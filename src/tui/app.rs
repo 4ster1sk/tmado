@@ -4475,23 +4475,18 @@ impl App {
         });
     }
 
-    fn external_preview_geometry(&self) -> (u32, u32) {
+    fn external_preview_geometry(&self) -> (u32, u32, u16, u16) {
         let font = self
             .picker
             .as_ref()
             .map(|picker| picker.font_size())
             .unwrap_or_else(|| ratatui_image::FontSize::new(8, 16));
-        let (cells_w, cells_h) = if self.preview_area.width > 2 && self.preview_area.height > 2 {
-            (
-                self.preview_area.width.saturating_sub(2),
-                self.preview_area.height.saturating_sub(2),
-            )
-        } else {
-            (80, 24)
-        };
+        let (cols, rows) = self.preview_inner_cells();
         (
-            (cells_w as u32 * font.width.max(1) as u32).max(1),
-            (cells_h as u32 * font.height.max(1) as u32).max(1),
+            (cols as u32 * font.width.max(1) as u32).max(1),
+            (rows as u32 * font.height.max(1) as u32).max(1),
+            cols,
+            rows,
         )
     }
 
@@ -4511,7 +4506,7 @@ impl App {
             token
         });
         let settings = self.effective_preview_settings();
-        let (width_px, height_px) = self.external_preview_geometry();
+        let (width_px, height_px, cols, rows) = self.external_preview_geometry();
         let request_id = self.preview_request_id;
         self.preview_loading = Some(PreviewLoading {
             path: path.clone(),
@@ -4537,6 +4532,8 @@ impl App {
                 settings.max_dimension,
                 width_px,
                 height_px,
+                cols,
+                rows,
                 tx,
                 token,
             )
@@ -4955,7 +4952,7 @@ impl App {
                     self.preview_content.clear();
                     return Ok(());
                 }
-                let (width_px, height_px) = self.external_preview_geometry();
+                let (width_px, height_px, cols, rows) = self.external_preview_geometry();
                 self.preview_loading = Some(PreviewLoading {
                     path: path.clone(),
                     started_at: Instant::now(),
@@ -4984,6 +4981,8 @@ impl App {
                         max_dimension,
                         width_px,
                         height_px,
+                        cols,
+                        rows,
                         tx_for_job,
                         token_for_job,
                     )
@@ -5126,12 +5125,15 @@ impl App {
         {
             let old = self.preview_scroll;
             if delta > 0 {
-                self.preview_scroll = self.preview_scroll.saturating_add(delta as u16);
+                self.preview_scroll = self
+                    .preview_scroll
+                    .saturating_add(delta.min(u16::MAX as i32) as u16);
             } else {
                 self.preview_scroll = self
                     .preview_scroll
-                    .saturating_sub(delta.unsigned_abs() as u16);
+                    .saturating_sub(delta.unsigned_abs().min(u16::MAX as u32) as u16);
             }
+            self.clamp_preview_scroll();
             return self.preview_scroll != old;
         }
         if self.focus == Focus::Preview && self.original_image.is_some() {
@@ -5252,14 +5254,53 @@ impl App {
         }
     }
 
-    fn preview_inner_size(&self) -> (f32, f32) {
+    pub(crate) fn preview_inner_cells(&self) -> (u16, u16) {
         let width = self.preview_area.width.saturating_sub(2);
         let height = self.preview_area.height.saturating_sub(2);
         if width == 0 || height == 0 {
-            (58.0, 18.0)
+            (58, 18)
         } else {
-            (width as f32, height as f32)
+            (width, height)
         }
+    }
+
+    fn preview_inner_size(&self) -> (f32, f32) {
+        let (width, height) = self.preview_inner_cells();
+        (width as f32, height as f32)
+    }
+
+    pub(crate) fn preview_text_total_lines(&self, width: u16) -> usize {
+        let width = width.max(1);
+        if !self.preview_lines.is_empty() {
+            crate::tui::ui::wrapped_line_count_for_lines(&self.preview_lines, width)
+        } else {
+            crate::tui::ui::wrapped_line_count(&self.preview_content, width)
+        }
+    }
+
+    pub(crate) fn preview_text_content_width(&self, inner_width: u16, inner_height: u16) -> u16 {
+        if inner_width == 0 {
+            return 0;
+        }
+        if inner_width > 1 && self.preview_text_total_lines(inner_width) > inner_height as usize {
+            inner_width - 1
+        } else {
+            inner_width
+        }
+    }
+
+    pub(crate) fn preview_text_max_scroll(&self, inner_width: u16, inner_height: u16) -> u16 {
+        let content_width = self.preview_text_content_width(inner_width, inner_height);
+        let total_lines = self.preview_text_total_lines(content_width.max(1));
+        total_lines
+            .saturating_sub(inner_height as usize)
+            .min(u16::MAX as usize) as u16
+    }
+
+    pub fn clamp_preview_scroll(&mut self) {
+        let (width, height) = self.preview_inner_cells();
+        let max_scroll = self.preview_text_max_scroll(width, height);
+        self.preview_scroll = self.preview_scroll.min(max_scroll);
     }
 
     fn preview_pan_step(&self) -> (i32, i32) {
@@ -5369,12 +5410,57 @@ impl App {
             self.preview_pan.1 += delta * step_y;
             self.clamp_preview_pan();
         } else if delta > 0 {
-            self.preview_scroll = self.preview_scroll.saturating_add(delta as u16);
+            self.preview_scroll = self
+                .preview_scroll
+                .saturating_add(delta.min(u16::MAX as i32) as u16);
+            self.clamp_preview_scroll();
         } else {
             self.preview_scroll = self
                 .preview_scroll
-                .saturating_sub(delta.unsigned_abs() as u16);
+                .saturating_sub(delta.unsigned_abs().min(u16::MAX as u32) as u16);
+            self.clamp_preview_scroll();
         }
+    }
+
+    pub fn scroll_preview_page(&mut self, mut delta_pages: i32) {
+        if self.config.reverse_scroll {
+            delta_pages = -delta_pages;
+        }
+        if self.is_image_preview_active() || self.original_image.is_some() {
+            let (_, inner_h) = self.preview_inner_size();
+            let step = ((inner_h * 0.8).round() as i32).max(1);
+            self.preview_pan.1 += delta_pages.saturating_mul(step);
+            self.clamp_preview_pan();
+            return;
+        }
+        let (_, inner_h) = self.preview_inner_cells();
+        let step = crate::tui::ui::page_step(inner_h as usize) as i32;
+        let delta = delta_pages.saturating_mul(step);
+        if delta > 0 {
+            self.preview_scroll = self
+                .preview_scroll
+                .saturating_add(delta.min(u16::MAX as i32) as u16);
+        } else {
+            self.preview_scroll = self
+                .preview_scroll
+                .saturating_sub(delta.unsigned_abs().min(u16::MAX as u32) as u16);
+        }
+        self.clamp_preview_scroll();
+    }
+
+    pub fn scroll_preview_to_top(&mut self) {
+        if self.is_image_preview_active() || self.original_image.is_some() {
+            return;
+        }
+        self.preview_scroll = 0;
+    }
+
+    pub fn scroll_preview_to_bottom(&mut self) {
+        if self.is_image_preview_active() || self.original_image.is_some() {
+            return;
+        }
+        let (width, height) = self.preview_inner_cells();
+        self.preview_scroll = self.preview_text_max_scroll(width, height);
     }
 
     pub fn shell_open_available(&self) -> bool {
@@ -9279,6 +9365,32 @@ impl Drop for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn preview_inner_cells_and_external_preview_geometry_fallback() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_dir = tempfile::tempdir()?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.picker = None;
+
+        app.preview_area = Rect::new(0, 0, 80, 24);
+        assert_eq!(app.preview_inner_cells(), (78, 22));
+        assert_eq!(app.external_preview_geometry(), (78 * 8, 22 * 16, 78, 22));
+
+        app.preview_area = Rect::new(0, 0, 2, 2);
+        assert_eq!(app.preview_inner_cells(), (58, 18));
+        assert_eq!(app.external_preview_geometry(), (58 * 8, 18 * 16, 58, 18));
+
+        app.preview_area = Rect::new(0, 0, 3, 4);
+        assert_eq!(app.preview_inner_cells(), (1, 2));
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[tokio::test]

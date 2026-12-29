@@ -96,11 +96,19 @@ command = "pdftoppm -png -singlefile -scale-to {height_px} {input} {out}"
 
 [[previewers]]
 name = "bat"
-match = ["*.rs", "*.md"]
+match = ["*.rs"]
 backends = ["local"]
 output = "text"
 text_format = "ansi"
 command = "bat --style=plain --color=always {input}"
+
+# Markdown preview with glow (ANSI text sized to the preview pane)
+[[previewers]]
+name = "markdown"
+match = ["*.md", "*.markdown"]
+output = "text"
+text_format = "ansi"
+command = "glow -s dark -w {cols} {input}"
 ```
 
 #### 識別とマージ規則
@@ -308,8 +316,9 @@ fingerprint が変わり、再度 Yes/No を確認する。
   - `{input}`: 入力ファイルパス（Local は実パス、リモートは一時ファイル）
   - `{out}`: 画像出力先一時ファイルパス（`output = "image"` 時）
   - `{width_px}` / `{height_px}`: Preview 領域のピクセル相当サイズ
+  - `{cols}` / `{rows}`: Preview 領域のセル数（列 / 行）
   - `{name}` / `{ext}` / `{backend}`
-- プレースホルダは自動でシェルクォートし、引用符内・コマンド置換内の使用を拒否する
+- プレースホルダは自動でシェルクォートし、引用符内・コマンド置換内・パラメータ展開内の使用を拒否する
 - 子プロセスは最小限の環境変数と専用一時 `cwd` で実行する
 - stdout / stderr は並行して読み取り、パイプ詰まりを防ぐ
 - タイムアウト・上限超過・キャンセル時はプロセスグループを kill する

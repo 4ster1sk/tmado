@@ -491,6 +491,8 @@ pub async fn execute_external_preview(
     max_dimension: u32,
     width_px: u32,
     height_px: u32,
+    cols: u16,
+    rows: u16,
     tx: tokio::sync::mpsc::Sender<TuiEvent>,
     cancel: CancellationToken,
 ) {
@@ -504,6 +506,8 @@ pub async fn execute_external_preview(
         max_dimension,
         width_px,
         height_px,
+        cols,
+        rows,
         &tx,
         &cancel,
     )
@@ -526,6 +530,8 @@ async fn execute_external_preview_inner(
     max_dimension: u32,
     width_px: u32,
     height_px: u32,
+    cols: u16,
+    rows: u16,
     tx: &tokio::sync::mpsc::Sender<TuiEvent>,
     cancel: &CancellationToken,
 ) -> anyhow::Result<()> {
@@ -637,6 +643,8 @@ async fn execute_external_preview_inner(
         &out_path.to_string_lossy(),
         width_px,
         height_px,
+        cols,
+        rows,
         &name,
         &ext,
         backend.kind().as_str(),
@@ -804,6 +812,22 @@ mod tests {
         assert!(!limited.contains("line3"));
     }
 
+    #[tokio::test]
+    async fn test_external_preview_command_receives_cols_and_rows() {
+        let rule = test_rule(
+            "printf '%sx%s' {cols} {rows}",
+            PreviewerOutput::Text,
+            PreviewerTextFormat::Plain,
+        );
+        let (data, failure) = run_external(rule, ExternalPreviewConfig::default()).await;
+        assert!(failure.is_none(), "unexpected failure: {:?}", failure);
+        assert_eq!(data.len(), 1);
+        match &data[0] {
+            PreviewData::ExternalText { content, .. } => assert_eq!(content, "80x24"),
+            other => panic!("expected external text, got {:?}", other),
+        }
+    }
+
     fn test_rule(
         command: &str,
         output: PreviewerOutput,
@@ -847,6 +871,8 @@ mod tests {
             4096,
             640,
             480,
+            80,
+            24,
             tx,
             cancel,
         ));
@@ -923,6 +949,8 @@ mod tests {
             4096,
             640,
             480,
+            80,
+            24,
             tx,
             token,
         ));

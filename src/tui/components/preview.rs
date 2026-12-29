@@ -1,5 +1,5 @@
 use anyhow::Result;
-use crossterm::event::{Event, KeyCode};
+use crossterm::event::{Event, KeyCode, KeyModifiers};
 use ratatui::{
     layout::Rect,
     style::Style,
@@ -9,6 +9,7 @@ use ratatui::{
 
 use crate::tui::app::{App, ExternalPreviewPaneState, Focus, ViewMode};
 use crate::tui::components::{Component, Message};
+use crate::tui::ui::{render_scroll_indicator, ScrollWindow};
 
 /// Render the shared file Preview/Edit pane used by Explorer, Search and
 /// Duplicates. Task History uses its own details renderer.
@@ -127,16 +128,34 @@ pub fn render_preview_pane(f: &mut Frame, area: Rect, app: &mut App, focused: bo
     } else {
         f.render_widget(block, area);
         // Priority 3: Text Fallback
+        let content_width = app.preview_text_content_width(inner_area.width, inner_area.height);
+        let total_lines = app.preview_text_total_lines(content_width.max(1));
+        let max_scroll = total_lines
+            .saturating_sub(inner_area.height as usize)
+            .min(u16::MAX as usize) as u16;
+        app.preview_scroll = app.preview_scroll.min(max_scroll);
+        let content_area = Rect::new(inner_area.x, inner_area.y, content_width, inner_area.height);
         if !app.preview_lines.is_empty() {
             if let Some(paragraph) = app.preview_paragraph() {
-                f.render_widget(paragraph, inner_area);
+                f.render_widget(paragraph, content_area);
             }
         } else {
             f.render_widget(
                 Paragraph::new(app.preview_content.as_str())
                     .scroll((app.preview_scroll, 0))
                     .wrap(ratatui::widgets::Wrap { trim: false }),
+                content_area,
+            );
+        }
+        if content_width < inner_area.width && total_lines > inner_area.height as usize {
+            render_scroll_indicator(
+                f,
                 inner_area,
+                ScrollWindow {
+                    offset: app.preview_scroll as usize,
+                    visible: inner_area.height as usize,
+                    total: total_lines,
+                },
             );
         }
     }
@@ -256,12 +275,40 @@ impl Component for PreviewComponent {
                     return Ok(Message::Consume);
                 }
 
+                KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                    app.move_selection(-10);
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                    app.move_selection(10);
+                    return Ok(Message::Consume);
+                }
                 KeyCode::Up => {
                     app.move_selection(-1);
                     return Ok(Message::Consume);
                 }
                 KeyCode::Down => {
                     app.move_selection(1);
+                    return Ok(Message::Consume);
+                }
+                KeyCode::PageUp => {
+                    app.scroll_preview_page(-1);
+                    return Ok(Message::Consume);
+                }
+                KeyCode::PageDown => {
+                    app.scroll_preview_page(1);
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char(' ') => {
+                    app.scroll_preview_page(1);
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Home if !app.is_image_preview_active() => {
+                    app.scroll_preview_to_top();
+                    return Ok(Message::Consume);
+                }
+                KeyCode::End if !app.is_image_preview_active() => {
+                    app.scroll_preview_to_bottom();
                     return Ok(Message::Consume);
                 }
                 KeyCode::Left => {

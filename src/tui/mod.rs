@@ -2989,10 +2989,15 @@ mod tests {
 
         // Text preview scrolling also must not reload the preview.
         app.original_image = None;
-        app.preview_content = "line1\nline2\nline3\nline4".to_string();
-        app.preview_lines = vec![ratatui::text::Line::from("line1")];
+        let text_lines = (1..=30).map(|i| format!("line{i}")).collect::<Vec<_>>();
+        app.preview_content = text_lines.join("\n");
+        app.preview_lines = text_lines
+            .iter()
+            .map(|line| ratatui::text::Line::from(line.clone()))
+            .collect();
         app.preview_paragraph_cache = None;
         app.preview_scroll = 0;
+        let text_generation = app.preview_generation;
         app.handle_mouse_event(MouseEvent {
             kind: MouseEventKind::ScrollDown,
             column: 50,
@@ -3001,8 +3006,316 @@ mod tests {
         })
         .await?;
         assert!(app.preview_scroll > 0);
+        assert_eq!(app.preview_generation, text_generation);
         assert!(app.preview_content.starts_with("line1"));
         let _ = MouseButton::Left;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_preview_text_scroll_metrics_and_clamping() -> Result<()> {
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.preview_area = Rect::new(0, 0, 22, 8); // inner 20x6
+
+        app.preview_content = "abcdefgh\n\n你好世界".to_string();
+        assert_eq!(app.preview_text_total_lines(4), 5);
+        // Wide symbols wider than a one-column line are ignored by ratatui's
+        // word wrapper, leaving one empty wrapped line for that input line.
+        assert_eq!(app.preview_text_total_lines(1), 10);
+        assert_eq!(app.preview_text_total_lines(8), 3);
+
+        app.preview_lines = vec![
+            ratatui::text::Line::from("12345"),
+            ratatui::text::Line::from(""),
+            ratatui::text::Line::from("你好"),
+        ];
+        assert_eq!(app.preview_text_total_lines(2), 6);
+        app.preview_lines.clear();
+
+        // Reserving the scrollbar column must be reflected in wrapping and max_scroll.
+        app.preview_content = "abcde\nfghij\nklmno\npqrst".to_string();
+        assert_eq!(app.preview_text_total_lines(5), 4);
+        assert_eq!(app.preview_text_content_width(5, 3), 4);
+        assert_eq!(app.preview_text_max_scroll(5, 3), 5);
+        assert_eq!(app.preview_text_content_width(5, 4), 5);
+        assert_eq!(app.preview_text_max_scroll(5, 4), 0);
+
+        app.preview_content = (0..40)
+            .map(|i| format!("line {i:02}\n"))
+            .collect::<Vec<_>>()
+            .join("");
+        app.preview_scroll = u16::MAX;
+        app.clamp_preview_scroll();
+        let expected = app.preview_text_max_scroll(20, 6);
+        assert_eq!(expected, 34);
+        assert_eq!(app.preview_scroll, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_preview_text_word_wrap_clamp_and_tiny_width_render() -> Result<()> {
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::Component;
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.focus = Focus::Preview;
+        app.preview_area = Rect::new(0, 0, 7, 4); // inner 5x2
+        app.preview_content = "a bbbbbb".to_string();
+        assert_eq!(app.preview_text_total_lines(5), 3);
+        assert_eq!(app.preview_text_total_lines(4), 3);
+        assert_eq!(app.preview_text_content_width(5, 2), 4);
+        assert_eq!(app.preview_text_max_scroll(5, 2), 1);
+        app.preview_scroll = 0;
+        app.scroll_preview_to_bottom();
+        assert_eq!(app.preview_scroll, 1);
+
+        // Highlighted multi-span lines use the same word-wrapped counting.
+        app.preview_content.clear();
+        app.preview_lines = vec![
+            ratatui::text::Line::from(""),
+            ratatui::text::Line::from(vec![
+                ratatui::text::Span::raw("a你"),
+                ratatui::text::Span::raw("b"),
+            ]),
+        ];
+        app.preview_paragraph_cache = None;
+        assert_eq!(app.preview_text_total_lines(2), 4);
+        assert_eq!(app.preview_text_total_lines(5), 2);
+        app.preview_lines.clear();
+
+        // Zero/one-column inner widths must not panic or underflow.
+        app.preview_content = "abc\ndef".to_string();
+        assert_eq!(app.preview_text_content_width(0, 3), 0);
+        assert_eq!(app.preview_text_content_width(1, 3), 1);
+        let _ = app.preview_text_total_lines(0);
+        let _ = app.preview_text_max_scroll(0, 3);
+        let _ = app.preview_text_max_scroll(1, 1);
+        app.preview_scroll = 0;
+        let mut preview = PreviewComponent::new();
+        for (width, height) in [(2u16, 2u16), (3, 3)] {
+            app.preview_area = Rect::new(0, 0, width, height);
+            let mut terminal = ratatui::Terminal::new(TestBackend::new(width, height))?;
+            terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_preview_text_scroll_keys_and_reverse_scroll() -> Result<()> {
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::Component;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.focus = Focus::Preview;
+        app.preview_area = Rect::new(0, 0, 22, 8); // inner 20x6
+        app.preview_content = (0..40)
+            .map(|i| format!("line {i:02}\n"))
+            .collect::<Vec<_>>()
+            .join("");
+        app.original_image = None;
+
+        let mut preview = PreviewComponent::new();
+        let key = |code, modifiers| Event::Key(KeyEvent::new(code, modifiers));
+        preview
+            .handle_event(&key(KeyCode::PageDown, KeyModifiers::NONE), &mut app)
+            .await?;
+        assert_eq!(app.preview_scroll, 5); // page_step(6) == 5
+        preview
+            .handle_event(&key(KeyCode::Char(' '), KeyModifiers::NONE), &mut app)
+            .await?;
+        assert_eq!(app.preview_scroll, 10);
+        preview
+            .handle_event(&key(KeyCode::PageUp, KeyModifiers::NONE), &mut app)
+            .await?;
+        assert_eq!(app.preview_scroll, 5);
+        preview
+            .handle_event(&key(KeyCode::End, KeyModifiers::NONE), &mut app)
+            .await?;
+        assert_eq!(app.preview_scroll, 34);
+        preview
+            .handle_event(&key(KeyCode::PageDown, KeyModifiers::NONE), &mut app)
+            .await?;
+        assert_eq!(app.preview_scroll, 34);
+        preview
+            .handle_event(&key(KeyCode::Home, KeyModifiers::NONE), &mut app)
+            .await?;
+        assert_eq!(app.preview_scroll, 0);
+        preview
+            .handle_event(&key(KeyCode::Down, KeyModifiers::NONE), &mut app)
+            .await?;
+        assert_eq!(app.preview_scroll, 1);
+        preview
+            .handle_event(&key(KeyCode::Up, KeyModifiers::NONE), &mut app)
+            .await?;
+        assert_eq!(app.preview_scroll, 0);
+        preview
+            .handle_event(&key(KeyCode::Down, KeyModifiers::SHIFT), &mut app)
+            .await?;
+        assert_eq!(app.preview_scroll, 10);
+        preview
+            .handle_event(&key(KeyCode::Up, KeyModifiers::SHIFT), &mut app)
+            .await?;
+        assert_eq!(app.preview_scroll, 0);
+
+        // reverse_scroll applies consistently to wheel, PageUp/PageDown and arrows.
+        app.config.reverse_scroll = true;
+        app.scroll_preview_by(3);
+        assert_eq!(app.preview_scroll, 0);
+        app.scroll_preview_by(-3);
+        assert_eq!(app.preview_scroll, 3);
+        preview
+            .handle_event(&key(KeyCode::PageDown, KeyModifiers::NONE), &mut app)
+            .await?;
+        assert_eq!(app.preview_scroll, 0);
+        preview
+            .handle_event(&key(KeyCode::PageUp, KeyModifiers::NONE), &mut app)
+            .await?;
+        assert_eq!(app.preview_scroll, 5);
+        preview
+            .handle_event(&key(KeyCode::Down, KeyModifiers::SHIFT), &mut app)
+            .await?;
+        assert_eq!(app.preview_scroll, 0);
+        preview
+            .handle_event(&key(KeyCode::Up, KeyModifiers::SHIFT), &mut app)
+            .await?;
+        assert_eq!(app.preview_scroll, 10);
+        app.config.reverse_scroll = false;
+
+        // Image PageUp/PageDown pan vertically by a larger step.
+        let image = image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            400,
+            400,
+            image::Rgba([1, 2, 3, 255]),
+        ));
+        app.original_image = Some(crate::tui::preview_service::PreviewImage::new(image));
+        app.preview_pan = (0, 0);
+        app.preview_zoom = 3.0;
+        app.preview_area = Rect::new(0, 0, 22, 12); // inner 20x10, step == 8
+        preview
+            .handle_event(&key(KeyCode::PageDown, KeyModifiers::NONE), &mut app)
+            .await?;
+        assert_eq!(app.preview_pan.1, 8);
+        preview
+            .handle_event(&key(KeyCode::PageUp, KeyModifiers::NONE), &mut app)
+            .await?;
+        assert_eq!(app.preview_pan.1, 0);
+        let max_pan_y = app.preview_pan_bounds().1;
+        preview
+            .handle_event(&key(KeyCode::Down, KeyModifiers::SHIFT), &mut app)
+            .await?;
+        assert_eq!(app.preview_pan.1, 10.min(max_pan_y));
+        preview
+            .handle_event(&key(KeyCode::Up, KeyModifiers::SHIFT), &mut app)
+            .await?;
+        assert_eq!(app.preview_pan.1, 0);
+        preview
+            .handle_event(&key(KeyCode::Home, KeyModifiers::NONE), &mut app)
+            .await?;
+        preview
+            .handle_event(&key(KeyCode::End, KeyModifiers::NONE), &mut app)
+            .await?;
+        preview
+            .handle_event(&key(KeyCode::Char(' '), KeyModifiers::NONE), &mut app)
+            .await?;
+        assert_eq!(app.preview_pan.1, 8);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_preview_text_scrollbar_render_and_resize_clamp() -> Result<()> {
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::Component;
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.focus = Focus::Preview;
+        app.preview_area = Rect::new(0, 0, 20, 8); // inner 18x6
+        app.preview_content = (0..30)
+            .map(|i| format!("row {i:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.preview_scroll = 1000;
+
+        let mut preview = PreviewComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(20, 8))?;
+        terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
+        assert_eq!(app.preview_scroll, 24);
+        {
+            let buffer = terminal.backend().buffer();
+            let symbol_at = |x: u16, y: u16| {
+                buffer.content()[y as usize * 20 + x as usize]
+                    .symbol()
+                    .to_string()
+            };
+            assert_eq!(symbol_at(18, 1), "▲");
+            assert_eq!(symbol_at(18, 6), "▼");
+        }
+
+        // Enlarging the pane clamps the existing scroll offset during rendering.
+        app.preview_area = Rect::new(0, 0, 20, 20); // inner 18x18
+        app.preview_scroll = 1000;
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(20, 20))?;
+        terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
+        assert_eq!(app.preview_scroll, 12);
+
+        // Short text is not scrollable and has no scrollbar.
+        app.preview_area = Rect::new(0, 0, 20, 8);
+        app.preview_content = "hello".to_string();
+        app.preview_scroll = 0;
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(20, 8))?;
+        terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
+        {
+            let buffer = terminal.backend().buffer();
+            assert_eq!(buffer.content()[38].symbol(), " ");
+        }
+
+        // Highlighted preview_lines use the same scrollbar/reservation path.
+        app.preview_content.clear();
+        app.preview_lines = (0..30)
+            .map(|i| ratatui::text::Line::from(format!("line {i:02}")))
+            .collect();
+        app.preview_paragraph_cache = None;
+        app.preview_scroll = 0;
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(20, 8))?;
+        terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer.content()[38].symbol(), "▲");
         Ok(())
     }
 

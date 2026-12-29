@@ -569,6 +569,8 @@ const PREVIEWER_PLACEHOLDERS: &[&str] = &[
     "out",
     "width_px",
     "height_px",
+    "cols",
+    "rows",
     "name",
     "ext",
     "backend",
@@ -747,6 +749,8 @@ pub fn render_previewer_command(
     out_path: &str,
     width_px: u32,
     height_px: u32,
+    cols: u16,
+    rows: u16,
     name: &str,
     ext: &str,
     backend: &str,
@@ -757,6 +761,8 @@ pub fn render_previewer_command(
             "out" => out_path.to_string(),
             "width_px" => width_px.to_string(),
             "height_px" => height_px.to_string(),
+            "cols" => cols.to_string(),
+            "rows" => rows.to_string(),
             "name" => name.to_string(),
             "ext" => ext.to_string(),
             "backend" => backend.to_string(),
@@ -806,6 +812,8 @@ mod tests {
             "/tmp/out.png",
             800,
             600,
+            120,
+            40,
             "a b.pdf",
             "pdf",
             "local",
@@ -818,6 +826,53 @@ mod tests {
         assert!(validate_previewer_template("tool $(echo {input})").is_err());
         assert!(validate_previewer_template("tool '{input}'").is_err());
         assert!(validate_previewer_template("echo {other}").is_ok());
+    }
+
+    #[test]
+    fn test_template_cols_rows_expansion_and_quote_context_rejection() {
+        let rendered = render_previewer_command(
+            "glow -w {cols} --rows {rows} --px {width_px}x{height_px} {input}",
+            "/tmp/a b.md",
+            "/tmp/out.png",
+            800,
+            600,
+            120,
+            40,
+            "a b.md",
+            "md",
+            "local",
+        )
+        .unwrap();
+        assert!(rendered.contains("-w '120'"));
+        assert!(rendered.contains("--rows '40'"));
+        assert!(rendered.contains("--px '800'x'600'"));
+        assert!(rendered.contains("'/tmp/a b.md'"));
+
+        let templates = [
+            "tool '{cols}'",
+            "tool \"{rows}\"",
+            "tool $'{cols}'",
+            "tool `echo {rows}`",
+            "tool ${x:-{cols}}",
+            "tool ${x:-{rows}}",
+            "tool $(echo {rows})",
+        ];
+        for template in templates {
+            assert!(
+                validate_previewer_template(template).is_err(),
+                "expected {template:?} to be rejected"
+            );
+            assert!(
+                render_previewer_command(
+                    template, "in", "out", 800, 600, 120, 40, "name", "md", "local"
+                )
+                .is_err(),
+                "expected {template:?} render to be rejected"
+            );
+        }
+
+        // Plain shell parameter expansion is not a placeholder and remains valid.
+        assert!(validate_previewer_template("tool ${HOME}").is_ok());
     }
 
     #[test]

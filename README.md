@@ -276,6 +276,9 @@ Copy / Move / Rename / Mkdir / Delete は利用できます。バックエンド
 #### プレビュー画面
 
 - **矢印キー**: テキストスクロール / 画像パン
+- **Shift+Up / Shift+Down**: テキストを10行スクロール / 画像を10ステップパン
+- **PageUp / PageDown / Space**: テキストを1ページスクロール（画像は縦方向に大きくパン）
+- **Home / End**: テキストの先頭 / 末尾へ移動
 - **+ / = / z / x / -**: 画像のズームイン・ズームアウト
 - **m**: 画像スケールモード切替（FitAll / FitWidth / FitHeight / ActualSize）
 - **b**: 画像背景切替（Checkerboard / Gray / None）
@@ -449,12 +452,20 @@ timeout_ms = 5000
 # supports [[previewers]] when allow_project_previewers = true above).
 [[previewers]]
 name = "bat"
-match = ["*.rs", "*.md"]
+match = ["*.rs"]
 backends = ["local"]
 output = "text"
 text_format = "ansi"
 auto_load = "inherit"
 command = "bat --style=plain --color=always {input}"
+
+# Markdown preview with glow (ANSI text sized to the preview pane)
+[[previewers]]
+name = "markdown"
+match = ["*.md", "*.markdown"]
+output = "text"
+text_format = "ansi"
+command = "glow -s dark -w {cols} {input}"
 
 [[previewers]]
 name = "pdf"
@@ -564,7 +575,7 @@ marquee_max_cycles = 2
 
 #### 外部プレビュー（`[[previewers]]`）
 
-拡張子などに一致するファイルを任意のローカルコマンドでプレビューできます。出力はプレーンテキスト（既存のシンタックスハイライト）、ANSI SGR テキスト、または画像ファイル（`{out}`）に限定されます。コマンドには `{input}` / `{out}` / `{width_px}` / `{height_px}` / `{name}` / `{ext}` / `{backend}` を自動シェルクォート付きで渡せます。
+拡張子などに一致するファイルを任意のローカルコマンドでプレビューできます。出力はプレーンテキスト（既存のシンタックスハイライト）、ANSI SGR テキスト、または画像ファイル（`{out}`）に限定されます。コマンドには `{input}` / `{out}` / `{width_px}` / `{height_px}` / `{cols}` / `{rows}` / `{name}` / `{ext}` / `{backend}` を自動シェルクォート付きで渡せます（`{cols}` / `{rows}` は Preview 領域のセル数）。Markdown は例えば `glow -s dark -w {cols} {input}` で ANSI テキストとして表示できます。
 
 - 既定では Preview を `Tab` またはクリックで選択したときのみ実行します。`preview.external.auto_load` と各ルールの `auto_load`（`inherit` / `none` / `local` / `all`）で自動実行を制御できます
 - リモート（SSH / OneDrive / rclone）は上限付きで一時ファイルへストリームし、失敗・タイムアウト・上限超過時は組み込みプレビューへフォールバックします
