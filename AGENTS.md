@@ -60,6 +60,7 @@ src/
     preview_service.rs 画像デコード/エンコード・構文ハイライトの worker
     events.rs        TUI / Backend イベント定義
     handler.rs       入力スレッド、ファイル監視
+    markdown.rs      組み込み Markdown レンダラー（Phase 1 MVP）
     ssh_watch.rs     SSH リモート監視ヘルパー
     marquee.rs       ステータスバー等の自動スクロール状態
     task_display.rs  タスク表示の短縮・コマンド要約
@@ -78,7 +79,7 @@ tmado.toml.sample    全設定のコメント付きサンプル
 - **バックエンド抽象化**: ストレージ固有処理は `src/core/` の `StorageBackend` 実装に閉じ込め、`BackendKind` / `BackendCapabilities` で機能差を表現します。TUI は `StorageBackend` と共通型のみを使います。
 - **タスク管理**: 検索・重複探索・ファイル操作・アクション・ターミナルは `TaskManager` で状態管理し、進捗・キャンセル・履歴を統一します。転送の衝突待ちは共通の通知・Tasks・ステータスバーから開き直せます。
 - **タブと転送**: `WorkspaceTab` はバックエンド Arc・場所・一覧・選択を保持し、タスクは開始元タブ ID と backend handle/location を保持します。v0.1.4 では `WORKSPACE_TABS_ENABLED = false` でタブ UI・`Alt` ショートカット・タブクリック・`tab://` を無効化し、タスク復帰は単一タブ内で復元します（タブ有効化は v0.2.0）。`ssh://` / `od://` / `rc://` など URI 宛ての Copy/Move が `core::transfer` コーディネーターを使い、通常パスは従来のバックエンド操作を使います。転送先は Local / SSH / rclone / OneDrive（SharePoint 含む）に対応し、OneDrive は upload session と `deferCommit`、rclone は一時ファイル + `moveto` を使います（原子的 no-clobber の完全保証はありません）。
-- **プレビュー**: テキスト/画像/アーカイブの読み込みとデコード/エンコード/ハイライトはワーカーで行い、選択変更時は古いリクエストを破棄します。
+- **プレビュー**: テキスト/画像/アーカイブの読み込みとデコード/エンコード/ハイライトはワーカーで行い、選択変更時は古いリクエストを破棄します。`.md` / `.markdown` / `.mdown` / `.mkd` は `pulldown-cmark` ベースの組み込み Markdown レンダラーで整形表示し、Preview の `v` で `Rendered` / `Raw` を切り替えられます。外部 `[[previewers]]` が一致する場合は外部プレビューアを優先し、失敗・拒否時は組み込み Markdown へフォールバックします。
 - **ランタイムデータ**: キャッシュと認証状態を分離し、XDG ディレクトリ配下へ保存します（後述）。
 
 ### バックエンド対応状況
@@ -213,6 +214,7 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 | [`docs/file-info-popup-design.md`](docs/file-info-popup-design.md) | ファイル情報ポップアップと取得項目 |
 | [`docs/image-preview-performance-design.md`](docs/image-preview-performance-design.md) | 画像デコード/エンコード worker、キャッシュ、先読み設計 |
 | [`docs/loading-indicators-design.md`](docs/loading-indicators-design.md) | 非同期ディレクトリローダー、Activity、未実装の blocking 処理対策 |
+| [`docs/markdown-preview-design.md`](docs/markdown-preview-design.md) | 組み込み Markdown ビューア（Phase 1 MVP）のレンダリング、ワーカー、設定、将来拡張 |
 | [`docs/onedrive-token-refresh-design.md`](docs/onedrive-token-refresh-design.md) | OneDrive access token 更新、補完・切り替え共有、失敗抑止、`--ssh` 起動警告 |
 | [`docs/path-jump-design.md`](docs/path-jump-design.md) | Go to Path の入力・非同期補完・ファイルジャンプ設計 |
 | [`docs/preview-plugin-design.md`](docs/preview-plugin-design.md) | 外部コマンドによるプレビュー拡張、承認、リモート入力、Loading 設計 |

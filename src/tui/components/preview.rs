@@ -215,6 +215,14 @@ impl Component for PreviewComponent {
         }
         match event {
             Event::Key(key) => match key.code {
+                KeyCode::Char('v')
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                {
+                    if app.toggle_markdown_preview_mode() {
+                        return Ok(Message::Consume);
+                    }
+                }
                 KeyCode::Char('+') | KeyCode::Char('=') => {
                     app.zoom_preview(0.1);
                     return Ok(Message::Consume);

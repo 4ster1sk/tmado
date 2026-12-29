@@ -428,6 +428,7 @@ cache_bytes = 67108864
 encode_cache_entries = 4
 encode_delay_ms = 20
 double_click_to_edit = true
+markdown = "rendered"
 
 [preview.remote]
 delay_ms = 350
@@ -560,6 +561,7 @@ marquee_max_cycles = 2
 | `preview.encode_cache_entries` | Local `4` / Remote `2` | エンコード結果キャッシュの件数 |
 | `preview.encode_delay_ms` | `20` | ズーム/パン/リサイズ連続操作をまとめてからエンコードを開始する遅延（ミリ秒、`0` で無効） |
 | `preview.double_click_to_edit` | `true` | Preview ペインのダブルクリックで Edit へ入るか（画像表示時は常に無効） |
+| `preview.markdown` | `"rendered"` | 組み込み Markdown プレビューの表示モード。`"rendered"`（整形表示）または `"raw"`（ソース表示）。Preview で `v` を押すと一時的に切り替え可能 |
 | `preview.remote.*` | 上記 Remote 値 | リモートバックエンド（OneDrive / rclone / SSH）用の上書き |
 | `preview.external.allow_project_previewers` | `false` | カレントの `tmado.toml` の `[[previewers]]` を有効化（信頼済みユーザー設定のみ有効） |
 | `preview.external.auto_load` | `"none"` | 外部プレビューアの自動実行。`"none"` / `"local"`（Local のみ） / `"all"` |
@@ -573,9 +575,18 @@ marquee_max_cycles = 2
 
 画像読み込み中はパスとスピナーを表示し、デコード・エンコード・構文ハイライトはバックグラウンドで実行します。画像は `max_pixels` で上限を守り `max_dimension` へ縮小してキャッシュします。8MiB を超える画像は自動先読みしません。
 
+#### 組み込み Markdown プレビュー
+
+`.md` / `.markdown` / `.mdown` / `.mkd`（大文字小文字を区別しない）は、組み込みレンダラーで見出し・段落・強調・インラインコード・コードブロック（構文ハイライト付き）・リスト・タスクリスト・引用・水平線・リンク・画像プレースホルダー・表を整形表示します。既定は `[preview] markdown = "rendered"` です。
+
+- Preview で `v` を押すと `Rendered` と `Raw`（ソース表示）を切り替えられます。整形表示中は `[MD]`、ソース表示中は `[Raw]` バッジが表示されます
+- 256KiB を超える Markdown は整形せずソース表示へフォールバックし、タイトルは `[Raw]` になります（この状態では `v` による再整形は行いません）
+- `[[previewers]]` が `*.md` に一致する場合は外部プレビューアが優先されます。失敗・タイムアウト・拒否時は組み込み Markdown プレビューへフォールバックします
+- 編集（`e` / ダブルクリック）は Rendered / Raw のどちらでも通常のテキストファイルとして動作します
+
 #### 外部プレビュー（`[[previewers]]`）
 
-拡張子などに一致するファイルを任意のローカルコマンドでプレビューできます。出力はプレーンテキスト（既存のシンタックスハイライト）、ANSI SGR テキスト、または画像ファイル（`{out}`）に限定されます。コマンドには `{input}` / `{out}` / `{width_px}` / `{height_px}` / `{cols}` / `{rows}` / `{name}` / `{ext}` / `{backend}` を自動シェルクォート付きで渡せます（`{cols}` / `{rows}` は Preview 領域のセル数）。Markdown は例えば `glow -s dark -w {cols} {input}` で ANSI テキストとして表示できます。
+拡張子などに一致するファイルを任意のローカルコマンドでプレビューできます。出力はプレーンテキスト（既存のシンタックスハイライト）、ANSI SGR テキスト、または画像ファイル（`{out}`）に限定されます。コマンドには `{input}` / `{out}` / `{width_px}` / `{height_px}` / `{cols}` / `{rows}` / `{name}` / `{ext}` / `{backend}` を自動シェルクォート付きで渡せます（`{cols}` / `{rows}` は Preview 領域のセル数）。Markdown は組み込みプレビューがありますが、`[[previewers]]` で `*.md` を指定すれば例えば `glow -s dark -w {cols} {input}` のような外部プレビューアを優先させることもできます。
 
 - 既定では Preview を `Tab` またはクリックで選択したときのみ実行します。`preview.external.auto_load` と各ルールの `auto_load`（`inherit` / `none` / `local` / `all`）で自動実行を制御できます
 - リモート（SSH / OneDrive / rclone）は上限付きで一時ファイルへストリームし、失敗・タイムアウト・上限超過時は組み込みプレビューへフォールバックします

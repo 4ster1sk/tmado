@@ -81,6 +81,8 @@ encode_cache_entries = 4
 encode_delay_ms = 20
 # Double-click Preview pane to enter Edit mode (images are always excluded)
 double_click_to_edit = true
+# Built-in Markdown preview mode: "rendered" or "raw" (toggle with v in Preview)
+markdown = "rendered"
 
 # Remote backend defaults (OneDrive / rclone). Uncomment to override.
 [preview.remote]

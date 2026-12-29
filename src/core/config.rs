@@ -4,6 +4,14 @@ use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum MarkdownPreviewMode {
+    #[default]
+    Rendered,
+    Raw,
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Default)]
 pub enum ImageScaleMode {
     #[default]
@@ -126,6 +134,9 @@ pub struct PreviewConfig {
     /// Double-clicking the Preview pane enters Edit mode. Can be disabled.
     #[serde(default = "default_double_click_to_edit")]
     pub double_click_to_edit: bool,
+    /// Built-in Markdown preview mode (`rendered` or `raw`).
+    #[serde(default)]
+    pub markdown: MarkdownPreviewMode,
     #[serde(default)]
     pub remote: RemotePreviewConfig,
     #[serde(default)]
@@ -212,6 +223,7 @@ impl Default for PreviewConfig {
             encode_cache_entries: default_encode_cache_entries(),
             encode_delay_ms: default_encode_delay_ms(),
             double_click_to_edit: default_double_click_to_edit(),
+            markdown: MarkdownPreviewMode::default(),
             remote: RemotePreviewConfig::default(),
             external: ExternalPreviewConfig::default(),
         }
@@ -1012,6 +1024,38 @@ mod tests {
 
         let legacy: Config = toml::from_str("preview_max_size = 4096\n").unwrap();
         assert_eq!(legacy.effective_preview_max_size(), 4096);
+    }
+
+    #[test]
+    fn test_markdown_preview_mode_config() {
+        let config = Config::default();
+        assert_eq!(config.preview.markdown, MarkdownPreviewMode::Rendered);
+
+        let rendered: Config = toml::from_str(
+            r#"
+            [preview]
+            markdown = "rendered"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(rendered.preview.markdown, MarkdownPreviewMode::Rendered);
+
+        let raw: Config = toml::from_str(
+            r#"
+            [preview]
+            markdown = "raw"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(raw.preview.markdown, MarkdownPreviewMode::Raw);
+
+        let invalid = toml::from_str::<Config>(
+            r#"
+            [preview]
+            markdown = "invalid"
+            "#,
+        );
+        assert!(invalid.is_err());
     }
 
     #[test]

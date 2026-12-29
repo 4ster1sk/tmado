@@ -29,7 +29,8 @@ use crate::core::ssh::{
 };
 use crate::core::{
     config::{
-        ActionConfig, Config, ElevationMode, ImageBackground, ImageScaleMode, PreviewSettings,
+        ActionConfig, Config, ElevationMode, ImageBackground, ImageScaleMode, MarkdownPreviewMode,
+        PreviewSettings,
     },
     local::LocalBackend,
     terminal::TerminalSession,
@@ -39,6 +40,7 @@ use crate::core::{
 };
 use crate::tui::events::PreviewStage;
 use crate::tui::handler::InputControl;
+use crate::tui::markdown::{MarkdownDocument, MarkdownRenderOptions};
 use crate::tui::marquee::{MarqueeConfig, MarqueeState};
 use crate::tui::notifications::{NotificationCenter, NotificationLevel};
 use crate::tui::path_input::{
@@ -49,7 +51,7 @@ use crate::tui::path_input::{
 };
 use crate::tui::preview_service::{
     build_decode_request, DecodeKind, EncodeRequest, HighlightRequest, ImageCacheKey, PreviewImage,
-    PreviewRenderKey, PreviewService, MAX_SYNTAX_HIGHLIGHT_BYTES,
+    PreviewRenderKey, PreviewService, TextPreviewMode, MAX_SYNTAX_HIGHLIGHT_BYTES,
 };
 use crate::tui::tasks::{
     spawn_core_task, PendingTerminal, TaskClass, TaskEvent, TaskFailure, TaskId, TaskKind,
@@ -280,6 +282,9 @@ pub struct App {
     pub preview_content: String,
     pub preview_lines: Vec<ratatui::text::Line<'static>>,
     pub preview_paragraph_cache: Option<ratatui::widgets::Paragraph<'static>>,
+    pub preview_is_markdown: bool,
+    pub preview_markdown_mode: MarkdownPreviewMode,
+    pub preview_markdown_doc: Option<MarkdownDocument>,
     pub preview_protocol: Option<&'static str>,
     pub terminal_info: TerminalInfo,
     pub refresh_alt_key: Option<KeySpec>,
@@ -1001,6 +1006,9 @@ impl App {
             preview_content: String::new(),
             preview_lines: Vec::new(),
             preview_paragraph_cache: None,
+            preview_is_markdown: false,
+            preview_markdown_mode: final_config.preview.markdown,
+            preview_markdown_doc: None,
             preview_protocol,
             terminal_info,
             refresh_alt_key,
@@ -2265,6 +2273,30 @@ impl App {
         raw
     }
 
+    fn markdown_preview_badge(&self) -> &'static str {
+        if self.preview_is_markdown
+            && self.preview_pane_mode() == PreviewPaneMode::Preview
+            && !self.has_image_preview()
+            && self.matched_previewer.is_none()
+        {
+            match self.preview_markdown_mode {
+                MarkdownPreviewMode::Raw => " [Raw]",
+                MarkdownPreviewMode::Rendered => {
+                    let rendered_available = self.preview_markdown_doc.is_some()
+                        || (self.preview_loading.is_some()
+                            && self.preview_content.len() <= MAX_SYNTAX_HIGHLIGHT_BYTES);
+                    if rendered_available {
+                        " [MD]"
+                    } else {
+                        " [Raw]"
+                    }
+                }
+            }
+        } else {
+            ""
+        }
+    }
+
     #[cfg(test)]
     pub fn preview_title(&self) -> String {
         let mode = match self.preview_pane_mode() {
@@ -2281,7 +2313,8 @@ impl App {
         } else {
             ""
         };
-        format!(" {}: {}{}{} ", mode, name, suffix, badge)
+        let md_badge = self.markdown_preview_badge();
+        format!(" {}: {}{}{}{} ", mode, name, suffix, badge, md_badge)
     }
 
     pub fn preview_title_for_width(&self, width: u16) -> String {
@@ -2302,19 +2335,25 @@ impl App {
         } else {
             ""
         };
+        let md_badge = self.markdown_preview_badge();
+        let badges = format!("{}{}", badge, md_badge);
         let prefix = format!(" {}: ", mode);
         let usable = (width as usize).saturating_sub(2);
-        let fixed = prefix.width() + suffix.width() + badge.width() + 1;
+        let fixed = prefix.width() + suffix.width() + badges.width() + 1;
         if usable <= fixed + 1 {
-            let compact = format!("{}{}{} ", mode, badge, suffix);
-            if compact.width() < usable {
+            let compact = format!("{}{}{} ", mode, badges, suffix);
+            if compact.width() <= usable {
                 return compact;
             }
-            return format!("{} ", mode);
+            let minimal = format!("{} ", mode);
+            if minimal.width() <= usable {
+                return minimal;
+            }
+            return truncate_middle_width(minimal.trim_end(), usable);
         }
         let name_budget = usable - fixed;
         let truncated = truncate_middle_width(&name, name_budget);
-        format!("{}{}{}{} ", prefix, truncated, suffix, badge)
+        format!("{}{}{}{} ", prefix, truncated, suffix, badges)
     }
 
     pub fn has_image_preview(&self) -> bool {
@@ -2506,6 +2545,8 @@ impl App {
         self.preview_render_key = None;
         self.preview_pending_key = None;
         self.original_image = None;
+        self.preview_is_markdown = false;
+        self.preview_markdown_doc = None;
         self.clear_preview_lines();
         if syntax.as_deref() == Some("none")
             || self.preview_content.len() > MAX_SYNTAX_HIGHLIGHT_BYTES
@@ -2524,7 +2565,7 @@ impl App {
                 request_id: self.preview_request_id,
                 path: path.to_path_buf(),
                 content: self.preview_content.clone(),
-                syntax,
+                mode: TextPreviewMode::Syntax { syntax },
             });
             return;
         }
@@ -2542,18 +2583,59 @@ impl App {
         self.preview_loading = None;
     }
 
+    fn text_preview_mode(&self, use_markdown: bool) -> TextPreviewMode {
+        if use_markdown {
+            let (width, _) = self.preview_inner_cells();
+            TextPreviewMode::Markdown {
+                width,
+                theme_color: self.theme_color(),
+            }
+        } else {
+            TextPreviewMode::Syntax { syntax: None }
+        }
+    }
+
+    fn render_text_preview_sync(&mut self, path: &Path, use_markdown: bool) {
+        if use_markdown {
+            let (width, _) = self.preview_inner_cells();
+            let document = crate::tui::markdown::render_markdown(
+                &self.preview_content,
+                MarkdownRenderOptions {
+                    width,
+                    theme_color: self.theme_color(),
+                },
+            );
+            self.preview_lines = document.lines.clone();
+            self.preview_markdown_doc = Some(document);
+            self.preview_paragraph_cache = None;
+        } else {
+            self.ensure_syntax_highlighter();
+            if let (Some(syntax_set), Some(theme_set)) = (&self.syntax_set, &self.theme_set) {
+                self.preview_lines =
+                    Self::highlight_content(syntax_set, theme_set, path, &self.preview_content);
+                self.preview_paragraph_cache = None;
+            }
+            self.preview_markdown_doc = None;
+        }
+        self.preview_loading = None;
+    }
+
     pub fn set_text_preview(&mut self, path: &Path, content: String) {
         self.preview_content = content;
         self.preview_image = None;
         self.preview_render_key = None;
         self.preview_pending_key = None;
         self.original_image = None;
+        self.preview_is_markdown = crate::tui::markdown::is_markdown_path(path);
+        self.preview_markdown_doc = None;
         self.clear_preview_lines();
         // Keep very large text previews responsive.
         if self.preview_content.len() > MAX_SYNTAX_HIGHLIGHT_BYTES {
             self.preview_loading = None;
             return;
         }
+        let use_markdown =
+            self.preview_is_markdown && self.preview_markdown_mode == MarkdownPreviewMode::Rendered;
         if let Some(service) = self.preview_service.clone() {
             if self.preview_loading.is_none() {
                 self.preview_loading = Some(PreviewLoading {
@@ -2565,17 +2647,54 @@ impl App {
                 request_id: self.preview_request_id,
                 path: path.to_path_buf(),
                 content: self.preview_content.clone(),
-                syntax: None,
+                mode: self.text_preview_mode(use_markdown),
             });
             return;
         }
-        self.ensure_syntax_highlighter();
-        if let (Some(syntax_set), Some(theme_set)) = (&self.syntax_set, &self.theme_set) {
-            self.preview_lines =
-                Self::highlight_content(syntax_set, theme_set, path, &self.preview_content);
-            self.preview_paragraph_cache = None;
+        self.render_text_preview_sync(path, use_markdown);
+        self.clamp_preview_scroll();
+    }
+
+    pub fn toggle_markdown_preview_mode(&mut self) -> bool {
+        if !self.preview_is_markdown
+            || self.preview_pane_mode() != PreviewPaneMode::Preview
+            || self.has_image_preview()
+            || self.external_preview_state.is_some()
+            || self.matched_previewer.is_some()
+        {
+            return false;
         }
-        self.preview_loading = None;
+        let Some(path) = self.current_preview_path() else {
+            return false;
+        };
+        if self.preview_content.len() > MAX_SYNTAX_HIGHLIGHT_BYTES {
+            self.preview_loading = None;
+            return false;
+        }
+        self.preview_markdown_mode = match self.preview_markdown_mode {
+            MarkdownPreviewMode::Rendered => MarkdownPreviewMode::Raw,
+            MarkdownPreviewMode::Raw => MarkdownPreviewMode::Rendered,
+        };
+        self.clear_preview_lines();
+        self.preview_markdown_doc = None;
+        let use_markdown = self.preview_markdown_mode == MarkdownPreviewMode::Rendered;
+        if let Some(service) = self.preview_service.clone() {
+            self.preview_request_id = self.preview_request_id.wrapping_add(1);
+            self.preview_loading = Some(PreviewLoading {
+                path: path.clone(),
+                started_at: Instant::now(),
+            });
+            service.request_highlight(HighlightRequest {
+                request_id: self.preview_request_id,
+                path,
+                content: self.preview_content.clone(),
+                mode: self.text_preview_mode(use_markdown),
+            });
+            return true;
+        }
+        self.render_text_preview_sync(&path, use_markdown);
+        self.clamp_preview_scroll();
+        true
     }
 
     pub fn clear_preview_lines(&mut self) {
@@ -4194,6 +4313,8 @@ impl App {
         self.preview_image = None;
         self.preview_render_key = None;
         self.preview_pending_key = None;
+        self.preview_is_markdown = false;
+        self.preview_markdown_doc = None;
         self.clear_preview_lines();
         self.preview_scroll = 0;
         match data {
@@ -4241,6 +4362,8 @@ impl App {
     fn apply_image(&mut self, image: Arc<PreviewImage>, path: &Path, keep_loading: bool) {
         let (w, h) = (image.base().width(), image.base().height());
         self.clear_preview_lines();
+        self.preview_is_markdown = false;
+        self.preview_markdown_doc = None;
         self.original_image = Some(image);
         self.preview_image = None;
         self.preview_render_key = None;
@@ -4286,6 +4409,8 @@ impl App {
                 self.preview_render_key = None;
                 self.preview_pending_key = None;
                 self.preview_loading = None;
+                self.preview_is_markdown = false;
+                self.preview_markdown_doc = None;
                 self.clear_preview_lines();
                 self.preview_content = error;
                 true
@@ -4354,8 +4479,39 @@ impl App {
             return false;
         }
         self.preview_lines = lines;
+        self.preview_markdown_doc = None;
         self.preview_paragraph_cache = None;
-        self.preview_scroll = 0;
+        self.clamp_preview_scroll();
+        if self
+            .preview_loading
+            .as_ref()
+            .map(|l| l.path == path)
+            .unwrap_or(false)
+        {
+            self.preview_loading = None;
+        }
+        true
+    }
+
+    pub fn apply_markdown_rendered(
+        &mut self,
+        request_id: u64,
+        path: PathBuf,
+        width: u16,
+        document: MarkdownDocument,
+    ) -> bool {
+        if request_id != self.preview_request_id {
+            return false;
+        }
+        if self.current_preview_path().as_ref() != Some(&path) {
+            return false;
+        }
+        let _ = width;
+        self.preview_is_markdown = true;
+        self.preview_lines = document.lines.clone();
+        self.preview_markdown_doc = Some(document);
+        self.preview_paragraph_cache = None;
+        self.clamp_preview_scroll();
         if self
             .preview_loading
             .as_ref()
@@ -4836,6 +4992,8 @@ impl App {
         self.preview_pending_key = None;
         self.original_image = None;
         self.clear_preview_lines();
+        self.preview_is_markdown = false;
+        self.preview_markdown_doc = None;
         self.preview_scroll = 0;
         self.preview_loading = None;
         self.matched_previewer = None;
@@ -5690,6 +5848,8 @@ impl App {
         self.preview_external_stage = None;
         self.preview_external_progress = None;
         self.preview_content.clear();
+        self.preview_is_markdown = false;
+        self.preview_markdown_doc = None;
         self.clear_preview_lines();
         self.external_prompt_yes_rect = None;
         self.external_prompt_no_rect = None;

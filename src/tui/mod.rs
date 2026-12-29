@@ -19,6 +19,7 @@ mod components;
 mod events;
 mod external_preview;
 mod handler;
+mod markdown;
 mod marquee;
 mod notifications;
 mod path_input;
@@ -805,6 +806,14 @@ async fn run_app(
                         }
                         BackendEvent::PreviewHighlighted { request_id, path, lines } => {
                             app.apply_highlighted(request_id, path, lines);
+                        }
+                        BackendEvent::PreviewMarkdownRendered {
+                            request_id,
+                            path,
+                            width,
+                            document,
+                        } => {
+                            app.apply_markdown_rendered(request_id, path, width, document);
                         }
                         BackendEvent::FileInfoLoaded {
                             request_id,
@@ -2567,6 +2576,14 @@ mod tests {
             } => {
                 app.apply_highlighted(request_id, path, lines);
             }
+            BackendEvent::PreviewMarkdownRendered {
+                request_id,
+                path,
+                width,
+                document,
+            } => {
+                app.apply_markdown_rendered(request_id, path, width, document);
+            }
             BackendEvent::FileChanged(_)
             | BackendEvent::WatcherError { .. }
             | BackendEvent::SshWatcherStopped { .. } => {}
@@ -2642,6 +2659,19 @@ mod tests {
         if let Some(idx) = app.entries.iter().position(|e| e.path == path) {
             app.table_state.select(Some(idx));
         }
+    }
+
+    fn preview_lines_text(app: &App) -> String {
+        app.preview_lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     #[tokio::test]
@@ -3353,6 +3383,7 @@ mod tests {
         use crate::tui::events::{BackendEvent, PreviewData, TuiEvent};
         use crate::tui::preview_service::{
             build_decode_request, DecodeKind, HighlightRequest, ImageCacheKey, PreviewService,
+            TextPreviewMode,
         };
         use ratatui::backend::TestBackend;
         use ratatui::widgets::{Block, Borders};
@@ -3556,7 +3587,7 @@ mod tests {
             request_id: 10,
             path: PathBuf::from("big.rs"),
             content,
-            syntax: None,
+            mode: TextPreviewMode::Syntax { syntax: None },
         });
         let async_highlight_request = start.elapsed();
         let start_wait = Instant::now();
@@ -8824,6 +8855,597 @@ auto_load = "none"
         assert_eq!(app.current_dir, original_dir);
         assert_eq!(app.view_mode, ViewMode::Search);
         assert_eq!(app.search_results, vec![dir.path().join("needle")]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_markdown_preview_rendered_raw_toggle_and_title() -> Result<()> {
+        use crate::core::config::MarkdownPreviewMode;
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::Component;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file = dir.path().join("note.md");
+        std::fs::write(
+            &file,
+            "# Heading\n\nHello **bold** and `code`.\n\n- [x] done\n",
+        )?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.config.preview.delay_ms = 0;
+        app.config.preview.loading_animation = false;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.preview_area = Rect::new(0, 0, 60, 20);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(100);
+        app.attach_preview_service(tx);
+        app.refresh().await?;
+        select_path(&mut app, &file);
+        app.update_preview().await?;
+        wait_for_preview(&mut app, &mut rx, |app| {
+            app.preview_is_markdown
+                && app.preview_markdown_doc.is_some()
+                && !app.preview_lines.is_empty()
+                && app.preview_loading.is_none()
+        })
+        .await?;
+        assert!(app.preview_title().contains("[MD]"));
+        assert_eq!(
+            app.preview_markdown_doc.as_ref().unwrap().headings[0].title,
+            "Heading"
+        );
+        let rendered = preview_lines_text(&app);
+        assert!(rendered.contains("Hello bold and code."));
+        assert!(!rendered.contains("**bold**"));
+
+        let mut preview = PreviewComponent::new();
+        let v_key = Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        preview.handle_event(&v_key, &mut app).await?;
+        assert_eq!(app.preview_markdown_mode, MarkdownPreviewMode::Raw);
+        assert!(app.preview_title().contains("[Raw]"));
+        wait_for_preview(&mut app, &mut rx, |app| {
+            app.preview_markdown_doc.is_none()
+                && !app.preview_lines.is_empty()
+                && app.preview_loading.is_none()
+        })
+        .await?;
+        let raw = preview_lines_text(&app);
+        assert!(raw.contains("# Heading"));
+        assert!(raw.contains("**bold**"));
+
+        preview.handle_event(&v_key, &mut app).await?;
+        assert_eq!(app.preview_markdown_mode, MarkdownPreviewMode::Rendered);
+        assert!(app.preview_title().contains("[MD]"));
+        wait_for_preview(&mut app, &mut rx, |app| {
+            app.preview_markdown_doc.is_some() && app.preview_loading.is_none()
+        })
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_markdown_preview_sync_and_large_fallback() -> Result<()> {
+        use crate::core::config::MarkdownPreviewMode;
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::{Component, Message};
+        use crate::tui::events::PreviewData;
+        use crate::tui::preview_service::MAX_SYNTAX_HIGHLIGHT_BYTES;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file = dir.path().join("note.md");
+        std::fs::write(&file, "# Sync Heading\n\nBody text\n")?;
+        let big_file = dir.path().join("big.md");
+        let big_content = format!("# Big\n\n{}", "x".repeat(MAX_SYNTAX_HIGHLIGHT_BYTES + 128));
+        std::fs::write(&big_file, &big_content)?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.refresh().await?;
+        select_path(&mut app, &file);
+        app.apply_preview_data(
+            file.clone(),
+            PreviewData::Text("# Sync Heading\n\nBody text\n".into()),
+        );
+        assert!(app.preview_is_markdown);
+        assert!(app.preview_markdown_doc.is_some());
+        assert!(app.preview_title().contains("[MD]"));
+        assert!(preview_lines_text(&app).contains("Sync Heading"));
+
+        // A finished worker fallback without a rendered document must not keep
+        // claiming [MD] while raw source is displayed.
+        let request_id = app.preview_request_id;
+        app.apply_highlighted(request_id, file.clone(), Vec::new());
+        assert!(app.preview_is_markdown);
+        assert!(app.preview_markdown_doc.is_none());
+        assert!(app.preview_title().contains("[Raw]"));
+        assert!(!app.preview_title().contains("[MD]"));
+        app.apply_preview_data(
+            file.clone(),
+            PreviewData::Text("# Sync Heading\n\nBody text\n".into()),
+        );
+        assert!(app.preview_title().contains("[MD]"));
+
+        assert!(app.toggle_markdown_preview_mode());
+        assert_eq!(app.preview_markdown_mode, MarkdownPreviewMode::Raw);
+        assert!(app.preview_markdown_doc.is_none());
+        assert!(preview_lines_text(&app).contains("# Sync Heading"));
+
+        app.preview_markdown_mode = MarkdownPreviewMode::Rendered;
+        select_path(&mut app, &big_file);
+        app.apply_preview_data(big_file.clone(), PreviewData::Text(big_content.clone()));
+        assert!(app.preview_is_markdown);
+        assert!(app.preview_lines.is_empty());
+        assert!(app.preview_markdown_doc.is_none());
+        assert!(app.preview_loading.is_none());
+        assert_eq!(app.preview_content, big_content);
+        let big_title = app.preview_title();
+        assert!(big_title.contains("[Raw]"), "{}", big_title);
+        assert!(!big_title.contains("[MD]"), "{}", big_title);
+        let mode_before = app.preview_markdown_mode;
+        assert!(!app.toggle_markdown_preview_mode());
+        assert_eq!(app.preview_markdown_mode, mode_before);
+        assert_eq!(app.preview_title(), big_title);
+        let mut preview = PreviewComponent::new();
+        let v_key = Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        let result = preview.handle_event(&v_key, &mut app).await?;
+        assert!(matches!(result, Message::None));
+        assert_eq!(app.preview_markdown_mode, mode_before);
+        assert_eq!(app.preview_title(), big_title);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_markdown_preview_title_width_badges() -> Result<()> {
+        use crate::core::config::MarkdownPreviewMode;
+        use crate::tui::events::PreviewData;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file = dir.path().join("note.md");
+        std::fs::write(&file, "# Title\n\nBody\n")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.refresh().await?;
+        select_path(&mut app, &file);
+        app.apply_preview_data(file.clone(), PreviewData::Text("# Title\n\nBody\n".into()));
+        assert!(app.preview_title().contains("[MD]"));
+
+        let wide = app.preview_title_for_width(60);
+        assert!(wide.contains("note.md"), "{}", wide);
+        assert!(wide.contains("[MD]"), "{}", wide);
+        assert!(wide.width() <= 60, "{} width={}", wide, wide.width());
+
+        let medium = app.preview_title_for_width(20);
+        assert!(medium.contains("[MD]"), "{}", medium);
+        assert!(medium.width() <= 20, "{} width={}", medium, medium.width());
+
+        // "Preview [MD] " is 13 columns; usable width is width - 2.
+        let exact = app.preview_title_for_width(15);
+        assert!(exact.contains("[MD]"), "{}", exact);
+        assert!(exact.width() <= 15, "{} width={}", exact, exact.width());
+
+        let narrow = app.preview_title_for_width(14);
+        assert!(!narrow.contains("[MD]"), "{}", narrow);
+        assert!(narrow.width() <= 14, "{} width={}", narrow, narrow.width());
+
+        let tiny = app.preview_title_for_width(5);
+        assert!(!tiny.contains("[MD]"), "{}", tiny);
+        assert!(tiny.width() <= 5, "{} width={}", tiny, tiny.width());
+
+        app.preview_markdown_mode = MarkdownPreviewMode::Raw;
+        app.preview_markdown_doc = None;
+        let raw_exact = app.preview_title_for_width(16);
+        assert!(raw_exact.contains("[Raw]"), "{}", raw_exact);
+        assert!(
+            raw_exact.width() <= 16,
+            "{} width={}",
+            raw_exact,
+            raw_exact.width()
+        );
+        let raw_narrow = app.preview_title_for_width(15);
+        assert!(!raw_narrow.contains("[Raw]"), "{}", raw_narrow);
+        assert!(
+            raw_narrow.width() <= 15,
+            "{} width={}",
+            raw_narrow,
+            raw_narrow.width()
+        );
+
+        app.preview_markdown_mode = MarkdownPreviewMode::Rendered;
+        app.apply_preview_data(file.clone(), PreviewData::Text("# Title\n\nBody\n".into()));
+        app.project_preview_badge = true;
+        let with_project = app.preview_title_for_width(80);
+        assert!(with_project.contains("[Project]"), "{}", with_project);
+        assert!(with_project.contains("[MD]"), "{}", with_project);
+        assert!(with_project.width() <= 80);
+        let project_narrow = app.preview_title_for_width(20);
+        assert!(project_narrow.width() <= 20);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_markdown_preview_state_resets_on_other_preview_types() -> Result<()> {
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::{Component, Message};
+        use crate::tui::events::PreviewData;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let md = dir.path().join("note.md");
+        std::fs::write(&md, "# Title\n\nBody\n")?;
+        let txt = dir.path().join("note.txt");
+        std::fs::write(&txt, "plain text\n")?;
+        let img = dir.path().join("pic.png");
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([1, 2, 3, 255])).save(&img)?;
+        let archive = dir.path().join("bundle.zip");
+        std::fs::write(&archive, b"PK\x03\x04archive")?;
+        let folder = dir.path().join("folder");
+        std::fs::create_dir(&folder)?;
+
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.refresh().await?;
+
+        let apply_md = |app: &mut App| {
+            select_path(app, &md);
+            app.apply_preview_data(md.clone(), PreviewData::Text("# Title\n\nBody\n".into()));
+            assert!(app.preview_is_markdown);
+            assert!(app.preview_markdown_doc.is_some());
+            assert!(app.preview_title().contains("[MD]"));
+        };
+
+        apply_md(&mut app);
+        select_path(&mut app, &txt);
+        app.apply_preview_data(txt.clone(), PreviewData::Text("plain text\n".into()));
+        assert!(!app.preview_is_markdown);
+        assert!(app.preview_markdown_doc.is_none());
+        assert!(!app.preview_title().contains("[MD]"));
+        assert!(!app.preview_title().contains("[Raw]"));
+        assert!(preview_lines_text(&app).contains("plain text"));
+        let mut preview = PreviewComponent::new();
+        let v_key = Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        let mode_before = app.preview_markdown_mode;
+        assert!(matches!(
+            preview.handle_event(&v_key, &mut app).await?,
+            Message::None
+        ));
+        assert_eq!(app.preview_markdown_mode, mode_before);
+
+        apply_md(&mut app);
+        select_path(&mut app, &img);
+        app.apply_preview_data(img.clone(), PreviewData::Image(image::open(&img)?));
+        assert!(!app.preview_is_markdown);
+        assert!(app.preview_markdown_doc.is_none());
+        assert!(!app.preview_title().contains("[MD]"));
+        assert!(!app.preview_title().contains("[Raw]"));
+        assert!(app.preview_lines.is_empty());
+
+        apply_md(&mut app);
+        select_path(&mut app, &folder);
+        app.apply_preview_data(folder.clone(), PreviewData::Directory(Vec::new()));
+        assert!(!app.preview_is_markdown);
+        assert!(app.preview_markdown_doc.is_none());
+        assert!(!app.preview_title().contains("[MD]"));
+        assert!(!app.preview_title().contains("[Raw]"));
+        assert!(app.preview_lines.is_empty());
+
+        apply_md(&mut app);
+        select_path(&mut app, &archive);
+        app.apply_preview_data(archive.clone(), PreviewData::Text("archive listing".into()));
+        assert!(!app.preview_is_markdown);
+        assert!(app.preview_markdown_doc.is_none());
+        assert!(!app.preview_title().contains("[MD]"));
+        assert!(!app.preview_title().contains("[Raw]"));
+
+        apply_md(&mut app);
+        app.view_mode = ViewMode::Tasks;
+        app.update_preview().await?;
+        assert!(!app.preview_is_markdown);
+        assert!(app.preview_markdown_doc.is_none());
+        assert!(app.preview_lines.is_empty());
+        assert!(!app.preview_title().contains("[MD]"));
+        assert!(!app.preview_title().contains("[Raw]"));
+
+        app.view_mode = ViewMode::Explorer;
+        apply_md(&mut app);
+        app.entries.clear();
+        app.table_state.select(None);
+        let mode_before = app.preview_markdown_mode;
+        assert!(!app.toggle_markdown_preview_mode());
+        assert_eq!(app.preview_markdown_mode, mode_before);
+        assert!(matches!(
+            preview.handle_event(&v_key, &mut app).await?,
+            Message::None
+        ));
+        assert_eq!(app.preview_markdown_mode, mode_before);
+        assert!(app.preview_is_markdown);
+        app.update_preview().await?;
+        assert!(!app.preview_is_markdown);
+        assert!(app.preview_markdown_doc.is_none());
+        assert!(app.preview_lines.is_empty());
+        assert!(!app.preview_title().contains("[MD]"));
+        assert!(!app.preview_title().contains("[Raw]"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_markdown_preview_config_raw_mode_initial_render() -> Result<()> {
+        use crate::core::config::MarkdownPreviewMode;
+        use crate::core::ssh::SshCliOptions;
+        use crate::tui::events::PreviewData;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file = dir.path().join("note.md");
+        std::fs::write(&file, "# Title\n\n**bold**\n")?;
+        let config_path = db_dir.path().join("config.toml");
+        std::fs::write(&config_path, "[preview]\nmarkdown = \"raw\"\n")?;
+        let mut app = App::new_with_options(
+            dir.path().to_path_buf(),
+            Some(db_dir.path().join("test.db")),
+            Some(config_path),
+            false,
+            SshCliOptions::default(),
+        )
+        .await?;
+        assert_eq!(app.preview_markdown_mode, MarkdownPreviewMode::Raw);
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.refresh().await?;
+        select_path(&mut app, &file);
+        app.apply_preview_data(
+            file.clone(),
+            PreviewData::Text("# Title\n\n**bold**\n".into()),
+        );
+        assert!(app.preview_is_markdown);
+        assert!(app.preview_markdown_doc.is_none());
+        assert!(app.preview_title().contains("[Raw]"));
+        assert!(!app.preview_title().contains("[MD]"));
+        let text = preview_lines_text(&app);
+        assert!(text.contains("# Title"));
+        assert!(text.contains("**bold**"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_markdown_preview_external_previewer_precedence_and_fallback() -> Result<()> {
+        use crate::core::previewer::PreviewerRegistry;
+        use crate::core::ssh::SshCliOptions;
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::Component;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file = dir.path().join("doc.md");
+        std::fs::write(&file, "# Built In\n\nOriginal **markdown**\n")?;
+        let file = std::fs::canonicalize(&file)?;
+        let user_config = db_dir.path().join("user.toml");
+        std::fs::write(
+            &user_config,
+            r#"
+[preview.external]
+auto_load = "local"
+
+[[previewers]]
+name = "md-external"
+match = ["*.md"]
+command = "printf 'external markdown'"
+output = "text"
+text_format = "plain"
+syntax = "none"
+"#,
+        )?;
+        let registry = PreviewerRegistry::load_from_paths(Some(&user_config), None);
+        let mut app = App::new_with_options(
+            dir.path().to_path_buf(),
+            Some(db_dir.path().join("test.db")),
+            Some(user_config),
+            false,
+            SshCliOptions::default(),
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.previewer_registry = registry;
+        let (tx, mut rx) = tokio::sync::mpsc::channel(50);
+        app.event_tx = Some(tx);
+        app.refresh().await?;
+        select_path(&mut app, &file);
+        app.refresh().await?;
+        assert!(app.matched_previewer.is_some());
+        assert!(!app.preview_title().contains("[MD]"));
+        assert!(!app.preview_title().contains("[Raw]"));
+        let mut preview = PreviewComponent::new();
+        let v_key = Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        let mode_before = app.preview_markdown_mode;
+        assert!(matches!(
+            preview.handle_event(&v_key, &mut app).await?,
+            crate::tui::components::Message::None
+        ));
+        assert_eq!(app.preview_markdown_mode, mode_before);
+        drain_external_preview(&mut app, &mut rx).await?;
+        assert_eq!(app.preview_content, "external markdown");
+        assert!(!app.preview_is_markdown);
+        assert!(app.preview_markdown_doc.is_none());
+        assert!(!app.preview_title().contains("[MD]"));
+        assert!(!app.preview_title().contains("[Raw]"));
+
+        app.handle_external_preview_failed(app.preview_request_id, file.clone(), "boom".into())
+            .await;
+        drain_external_preview(&mut app, &mut rx).await?;
+        assert!(app.preview_is_markdown);
+        assert!(app.preview_markdown_doc.is_some());
+        assert!(app.preview_title().contains("[MD]"));
+        assert!(preview_lines_text(&app).contains("Built In"));
+
+        let project_config = dir.path().join("project.toml");
+        std::fs::write(
+            &project_config,
+            r#"
+[[previewers]]
+name = "project-md"
+match = ["*.md"]
+command = "printf 'should not run'"
+output = "text"
+syntax = "none"
+"#,
+        )?;
+        let allow_config = db_dir.path().join("allow.toml");
+        std::fs::write(
+            &allow_config,
+            r#"
+[preview.external]
+allow_project_previewers = true
+auto_load = "none"
+"#,
+        )?;
+        app.previewer_registry =
+            PreviewerRegistry::load_from_paths(Some(&allow_config), Some(&project_config));
+        app.config.preview.external.allow_project_previewers = true;
+        app.focus = Focus::Explorer;
+        app.update_preview().await?;
+        assert!(matches!(
+            app.external_preview_state,
+            Some(crate::tui::app::ExternalPreviewPaneState::Placeholder)
+        ));
+        assert!(!app.preview_title().contains("[MD]"));
+        assert!(!app.preview_title().contains("[Raw]"));
+        let mode_before = app.preview_markdown_mode;
+        assert!(matches!(
+            preview.handle_event(&v_key, &mut app).await?,
+            crate::tui::components::Message::None
+        ));
+        assert_eq!(app.preview_markdown_mode, mode_before);
+        app.focus = Focus::Preview;
+        app.update_preview().await?;
+        assert!(matches!(
+            app.external_preview_state,
+            Some(crate::tui::app::ExternalPreviewPaneState::Prompt { .. })
+        ));
+        assert!(!app.preview_title().contains("[MD]"));
+        assert!(!app.preview_title().contains("[Raw]"));
+        let mode_before = app.preview_markdown_mode;
+        preview.handle_event(&v_key, &mut app).await?;
+        assert_eq!(app.preview_markdown_mode, mode_before);
+        assert!(!app.preview_title().contains("[MD]"));
+        preview
+            .handle_event(
+                &Event::Key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)),
+                &mut app,
+            )
+            .await?;
+        drain_external_preview(&mut app, &mut rx).await?;
+        assert!(!app.project_preview_badge);
+        assert!(app.preview_is_markdown);
+        assert!(app.preview_markdown_doc.is_some());
+        assert!(app.preview_title().contains("[MD]"));
+        assert!(!app.preview_title().contains("[Raw]"));
+        assert!(preview_lines_text(&app).contains("Built In"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_markdown_preview_edit_key_and_double_click_in_both_modes() -> Result<()> {
+        use crate::core::config::MarkdownPreviewMode;
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::Component;
+        use crate::tui::events::PreviewData;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file = dir.path().join("note.md");
+        std::fs::write(&file, "# Title\n\nBody\n")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.config.editor_command = Some("sh -c 'sleep 5' sh".to_string());
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.refresh().await?;
+        select_path(&mut app, &file);
+        app.apply_preview_data(file.clone(), PreviewData::Text("# Title\n\nBody\n".into()));
+        app.explorer_area = Rect::new(0, 0, 40, 20);
+        app.preview_area = Rect::new(40, 0, 60, 20);
+        app.ui_layout.list = app.explorer_area;
+        app.ui_layout.preview = Some(app.preview_area);
+        app.focus = Focus::Preview;
+
+        let mut preview = PreviewComponent::new();
+        let e_key = Event::Key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::empty()));
+        let click = mouse_left_down(50, 4);
+
+        for mode in [MarkdownPreviewMode::Rendered, MarkdownPreviewMode::Raw] {
+            if app.preview_markdown_mode != mode {
+                app.toggle_markdown_preview_mode();
+            }
+            assert_eq!(app.preview_markdown_mode, mode);
+            assert!(app.preview_is_markdown);
+
+            let before = app.task_manager.tasks().len();
+            preview.handle_event(&e_key, &mut app).await?;
+            assert_eq!(app.task_manager.tasks().len(), before + 1);
+            assert!(app.active_terminal.is_some());
+            let edit_title = app.preview_title();
+            assert!(edit_title.starts_with(" Edit: "));
+            assert!(!edit_title.contains("[MD]"), "{}", edit_title);
+            assert!(!edit_title.contains("[Raw]"), "{}", edit_title);
+            let mode_before = app.preview_markdown_mode;
+            let v_key = Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+            assert!(matches!(
+                preview.handle_event(&v_key, &mut app).await?,
+                crate::tui::components::Message::None
+            ));
+            assert_eq!(app.preview_markdown_mode, mode_before);
+            assert!(app.preview_title().starts_with(" Edit: "));
+            if let Some(task) = app.task_manager.tasks().last() {
+                app.cancel_task_by_id(task.id);
+            }
+            app.active_terminal = None;
+            app.terminals.clear();
+            app.focus = Focus::Preview;
+            app.preview_last_click = None;
+
+            let before = app.task_manager.tasks().len();
+            app.handle_mouse_event(click).await?;
+            app.handle_mouse_event(click).await?;
+            assert_eq!(app.task_manager.tasks().len(), before + 1);
+            assert!(app.active_terminal.is_some());
+            let edit_title = app.preview_title();
+            assert!(edit_title.starts_with(" Edit: "));
+            assert!(!edit_title.contains("[MD]"), "{}", edit_title);
+            assert!(!edit_title.contains("[Raw]"), "{}", edit_title);
+            if let Some(task) = app.task_manager.tasks().last() {
+                app.cancel_task_by_id(task.id);
+            }
+            app.active_terminal = None;
+            app.terminals.clear();
+            app.focus = Focus::Preview;
+            app.preview_last_click = None;
+        }
         Ok(())
     }
 

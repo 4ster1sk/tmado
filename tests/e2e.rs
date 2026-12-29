@@ -206,6 +206,41 @@ fn e2e_startup_navigation_and_text_preview() -> Result<()> {
 }
 
 #[test]
+fn e2e_markdown_preview_rendered_and_raw_toggle() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let cwd = root.path().join("cwd");
+    fs::create_dir_all(&cwd)?;
+    fs::write(
+        cwd.join("a_readme.md"),
+        "# Hello Markdown\n\nThis is **bold** text.\n\n- item one\n",
+    )?;
+
+    let mut session = TuiSession::spawn(root, &cwd, None)?;
+    let rendered = session.wait_for(Duration::from_secs(5), |s| {
+        s.contains("Hello Markdown")
+            && s.contains("This is bold text.")
+            && s.contains("[MD]")
+            && !s.contains("# Hello Markdown")
+            && !s.contains("**bold**")
+    })?;
+    assert!(!rendered.contains("**bold**"));
+    // Move focus to the Preview pane so Preview key bindings are active.
+    session.send(b"\t")?;
+    session.send(b"v")?;
+    session.wait_for(Duration::from_secs(5), |s| {
+        s.contains("[Raw]") && s.contains("# Hello Markdown") && s.contains("**bold**")
+    })?;
+    session.send(b"v")?;
+    session.wait_for(Duration::from_secs(5), |s| {
+        s.contains("[MD]") && s.contains("This is bold text.") && !s.contains("**bold**")
+    })?;
+    session.send(b"\t")?;
+    session.send(b"q")?;
+    session.wait_exit(Duration::from_secs(3))?;
+    Ok(())
+}
+
+#[test]
 fn e2e_copy_to_explicit_destination_name() -> Result<()> {
     let root = tempfile::tempdir()?;
     let cwd = root.path().join("cwd");

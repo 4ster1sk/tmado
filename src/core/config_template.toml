@@ -30,6 +30,7 @@
 # encode_cache_entries = 4
 # encode_delay_ms = 20
 # double_click_to_edit = true
+# markdown = "rendered"                # rendered | raw
 #
 # [preview.remote]                     # OneDrive / rclone / SSH defaults
 # delay_ms = 350

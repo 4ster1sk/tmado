@@ -210,11 +210,17 @@ pub struct EncodeRequest {
     pub pan: (i32, i32),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextPreviewMode {
+    Syntax { syntax: Option<String> },
+    Markdown { width: u16, theme_color: Color },
+}
+
 pub struct HighlightRequest {
     pub request_id: u64,
     pub path: PathBuf,
     pub content: String,
-    pub syntax: Option<String>,
+    pub mode: TextPreviewMode,
 }
 
 struct CacheEntry {
@@ -478,7 +484,7 @@ impl PreviewService {
         if state
             .pending
             .as_ref()
-            .map(|p| p.request_id == req.request_id && p.path == req.path)
+            .map(|p| p.request_id == req.request_id && p.path == req.path && p.mode == req.mode)
             == Some(true)
         {
             return;
@@ -628,6 +634,21 @@ async fn run_encode_worker(inner: Arc<Inner>) {
     }
 }
 
+enum WorkerHighlightResult {
+    Highlighted(Vec<ratatui::text::Line<'static>>),
+    Markdown {
+        width: u16,
+        document: crate::tui::markdown::MarkdownDocument,
+    },
+}
+
+fn plain_preview_lines(content: &str) -> Vec<ratatui::text::Line<'static>> {
+    content
+        .split('\n')
+        .map(|line| ratatui::text::Line::from(line.trim_end_matches('\r').to_string()))
+        .collect()
+}
+
 async fn run_highlight_worker(inner: Arc<Inner>) {
     loop {
         let req = loop {
@@ -641,18 +662,44 @@ async fn run_highlight_worker(inner: Arc<Inner>) {
         let request_id = req.request_id;
         let path = req.path;
         let content = req.content;
-        let syntax = req.syntax;
+        let mode = req.mode;
+        let too_large = content.len() > MAX_SYNTAX_HIGHLIGHT_BYTES;
         let path_for_worker = path.clone();
-        let lines = match tokio::task::spawn_blocking(move || {
-            highlight_with_default_sets_syntax(&path_for_worker, &content, syntax.as_deref())
-        })
-        .await
-        {
-            Ok(lines) => lines,
-            Err(error) => {
-                log::debug!("Syntax highlight worker failed: {}", error);
-                Vec::new()
+        let worker_result = match mode.clone() {
+            TextPreviewMode::Markdown { width, theme_color } if !too_large => {
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::tui::markdown::render_markdown(
+                        &content,
+                        crate::tui::markdown::MarkdownRenderOptions { width, theme_color },
+                    )
+                })
+                .await;
+                match result {
+                    Ok(document) => WorkerHighlightResult::Markdown { width, document },
+                    Err(error) => {
+                        log::debug!("Markdown worker failed: {}", error);
+                        WorkerHighlightResult::Highlighted(Vec::new())
+                    }
+                }
             }
+            TextPreviewMode::Syntax { syntax } if !too_large => {
+                let result = tokio::task::spawn_blocking(move || {
+                    highlight_with_default_sets_syntax(
+                        &path_for_worker,
+                        &content,
+                        syntax.as_deref(),
+                    )
+                })
+                .await;
+                match result {
+                    Ok(lines) => WorkerHighlightResult::Highlighted(lines),
+                    Err(error) => {
+                        log::debug!("Syntax highlight worker failed: {}", error);
+                        WorkerHighlightResult::Highlighted(Vec::new())
+                    }
+                }
+            }
+            _ => WorkerHighlightResult::Highlighted(plain_preview_lines(&content)),
         };
         let superseded = inner
             .highlight_state
@@ -660,20 +707,28 @@ async fn run_highlight_worker(inner: Arc<Inner>) {
             .unwrap()
             .pending
             .as_ref()
-            .map(|p| p.request_id != request_id)
+            .map(|p| p.request_id != request_id || p.path != path || p.mode != mode)
             .unwrap_or(false);
         if superseded {
             continue;
         }
         inner.stats.highlighted.fetch_add(1, Ordering::Relaxed);
-        let _ = inner
-            .tx
-            .send(TuiEvent::Backend(BackendEvent::PreviewHighlighted {
+        let event = match worker_result {
+            WorkerHighlightResult::Highlighted(lines) => BackendEvent::PreviewHighlighted {
                 request_id,
                 path,
                 lines,
-            }))
-            .await;
+            },
+            WorkerHighlightResult::Markdown { width, document } => {
+                BackendEvent::PreviewMarkdownRendered {
+                    request_id,
+                    path,
+                    width,
+                    document,
+                }
+            }
+        };
+        let _ = inner.tx.send(TuiEvent::Backend(event)).await;
     }
 }
 
@@ -1244,5 +1299,101 @@ mod tests {
             .iter()
             .flat_map(|l| l.spans.iter())
             .any(|s| s.style.fg.is_some()));
+    }
+
+    #[tokio::test]
+    async fn test_highlight_worker_drops_stale_same_id_different_mode() {
+        let (tx, mut rx) = mpsc::channel(100);
+        let service = PreviewService::new(tx);
+        let path = PathBuf::from("note.md");
+        let content = "# Title\n\nBody\n".to_string();
+        let first_mode = TextPreviewMode::Markdown {
+            width: 10,
+            theme_color: Color::Yellow,
+        };
+        service.request_highlight(HighlightRequest {
+            request_id: 7,
+            path: path.clone(),
+            content: content.clone(),
+            mode: first_mode,
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if service
+                .inner
+                .highlight_state
+                .lock()
+                .unwrap()
+                .pending
+                .is_none()
+            {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("worker did not take first highlight request");
+            }
+            tokio::task::yield_now().await;
+        }
+        let second_mode = TextPreviewMode::Syntax { syntax: None };
+        service.request_highlight(HighlightRequest {
+            request_id: 7,
+            path: path.clone(),
+            content,
+            mode: second_mode.clone(),
+        });
+        {
+            let state = service.inner.highlight_state.lock().unwrap();
+            let pending = state.pending.as_ref().expect("second request queued");
+            assert_eq!(pending.mode, second_mode);
+        }
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("highlight worker timed out")
+            .expect("channel closed");
+        match event {
+            TuiEvent::Backend(BackendEvent::PreviewHighlighted {
+                request_id,
+                path: event_path,
+                lines,
+            }) => {
+                assert_eq!(request_id, 7);
+                assert_eq!(event_path, path);
+                assert!(lines.iter().any(|line| {
+                    let text: String = line
+                        .spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect();
+                    text.contains("Title")
+                }));
+            }
+            _ => panic!("expected stale markdown result to be dropped"),
+        }
+        assert_eq!(service.stats().highlighted, 1);
+        assert!(tokio::time::timeout(Duration::from_millis(50), rx.recv())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_highlight_request_rejects_oversized_content() {
+        let (tx, _rx) = mpsc::channel(10);
+        let service = PreviewService::new(tx);
+        service.request_highlight(HighlightRequest {
+            request_id: 1,
+            path: PathBuf::from("big.md"),
+            content: "x".repeat(MAX_SYNTAX_HIGHLIGHT_BYTES + 1),
+            mode: TextPreviewMode::Markdown {
+                width: 40,
+                theme_color: Color::Yellow,
+            },
+        });
+        assert!(service
+            .inner
+            .highlight_state
+            .lock()
+            .unwrap()
+            .pending
+            .is_none());
     }
 }
