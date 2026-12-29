@@ -7,6 +7,7 @@ use ratatui::{
     Frame,
 };
 
+use crate::core::config::MarkdownPreviewMode;
 use crate::tui::app::{App, ExternalPreviewPaneState, Focus, ViewMode};
 use crate::tui::components::{Component, Message};
 use crate::tui::ui::{render_scroll_indicator, ScrollWindow};
@@ -128,8 +129,31 @@ pub fn render_preview_pane(f: &mut Frame, area: Rect, app: &mut App, focused: bo
     } else {
         f.render_widget(block, area);
         // Priority 3: Text Fallback
+        if app
+            .preview_markdown_doc
+            .as_ref()
+            .is_some_and(|doc| doc.prewrapped)
+            && app.preview_is_markdown
+            && app.preview_markdown_mode == MarkdownPreviewMode::Rendered
+            && inner_area.width > 0
+        {
+            let target_width = App::preview_markdown_content_width(inner_area.width);
+            if app.preview_markdown_width != Some(target_width)
+                && app.preview_markdown_pending_width != Some(target_width)
+            {
+                app.request_markdown_resize(target_width);
+            }
+        }
         let content_width = app.preview_text_content_width(inner_area.width, inner_area.height);
-        let total_lines = app.preview_text_total_lines(content_width.max(1));
+        let prewrapped_markdown = app
+            .preview_markdown_doc
+            .as_ref()
+            .is_some_and(|doc| doc.prewrapped);
+        let total_lines = if prewrapped_markdown {
+            app.preview_lines.len()
+        } else {
+            app.preview_text_total_lines(content_width.max(1))
+        };
         let max_scroll = total_lines
             .saturating_sub(inner_area.height as usize)
             .min(u16::MAX as usize) as u16;
@@ -222,6 +246,30 @@ impl Component for PreviewComponent {
                     if app.toggle_markdown_preview_mode() {
                         return Ok(Message::Consume);
                     }
+                }
+                KeyCode::Char(']')
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT)
+                        && app.markdown_preview_active() =>
+                {
+                    app.jump_markdown_heading(true);
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('[')
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT)
+                        && app.markdown_preview_active() =>
+                {
+                    app.jump_markdown_heading(false);
+                    return Ok(Message::Consume);
+                }
+                KeyCode::Char('o')
+                    if !key.modifiers.contains(KeyModifiers::CONTROL)
+                        && !key.modifiers.contains(KeyModifiers::ALT)
+                        && app.markdown_preview_active() =>
+                {
+                    app.open_markdown_outline();
+                    return Ok(Message::Consume);
                 }
                 KeyCode::Char('+') | KeyCode::Char('=') => {
                     app.zoom_preview(0.1);

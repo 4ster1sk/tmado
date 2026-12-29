@@ -151,7 +151,7 @@ impl GuideOverlayComponent {
             );
         }
         format!(
-            "\n [ Preview/Edit: Preview (Text/File) ]\n\n Arrow Keys        : Scroll Text\n Shift+Up/Down     : Scroll 10 Lines\n PageUp/PageDown   : Scroll Page\n Space             : Scroll Page Down\n Home / End        : Top / Bottom\n e                 : Edit File ('.' opens shell on Local/SSH)\n v                 : Toggle Markdown Rendered / Raw\n i                 : File Info\n {:<18}: Refresh preview\n Tab / Esc         : {}\n h / ?             : Close this guide\n\n [ Mouse ]\n Wheel             : Scroll text\n Click             : Focus Preview\n Double-click/edit : Enter Edit mode (text preview only)\n{}",
+            "\n [ Preview/Edit: Preview (Text/File) ]\n\n Arrow Keys        : Scroll Text\n Shift+Up/Down     : Scroll 10 Lines\n PageUp/PageDown   : Scroll Page\n Space             : Scroll Page Down\n Home / End        : Top / Bottom\n e                 : Edit File ('.' opens shell on Local/SSH)\n v                 : Toggle Markdown Rendered / Raw\n ] / [             : Next / Previous Markdown Heading\n o                 : Markdown Outline (when Rendered)\n i                 : File Info\n {:<18}: Refresh preview\n Tab / Esc         : {}\n h / ?             : Close this guide\n\n [ Mouse ]\n Wheel             : Scroll text\n Click             : Focus Preview\n Double-click/edit : Enter Edit mode (text preview only)\n{}",
             refresh, back, ssh_note
         )
     }

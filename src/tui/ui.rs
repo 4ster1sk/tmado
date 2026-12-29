@@ -15,6 +15,7 @@ pub enum InputLayer {
     QuitConfirm,
     Guide,
     FileInfo,
+    MarkdownOutline,
     ActionMenu,
     ActionForm,
     InputBox,

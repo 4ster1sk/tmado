@@ -285,6 +285,8 @@ pub struct App {
     pub preview_is_markdown: bool,
     pub preview_markdown_mode: MarkdownPreviewMode,
     pub preview_markdown_doc: Option<MarkdownDocument>,
+    pub preview_markdown_width: Option<u16>,
+    pub preview_markdown_pending_width: Option<u16>,
     pub preview_protocol: Option<&'static str>,
     pub terminal_info: TerminalInfo,
     pub refresh_alt_key: Option<KeySpec>,
@@ -352,6 +354,8 @@ pub struct App {
     pub image_scale_mode: ImageScaleMode,
     pub image_background: ImageBackground,
     pub show_guide_overlay: bool,
+    pub show_markdown_outline: bool,
+    pub markdown_outline_selected: usize,
     pub esc_timer: Option<std::time::Instant>,
     pub pending_action: Option<ActionConfig>,
     pub pending_refresh: bool,
@@ -1009,6 +1013,8 @@ impl App {
             preview_is_markdown: false,
             preview_markdown_mode: final_config.preview.markdown,
             preview_markdown_doc: None,
+            preview_markdown_width: None,
+            preview_markdown_pending_width: None,
             preview_protocol,
             terminal_info,
             refresh_alt_key,
@@ -1076,6 +1082,8 @@ impl App {
             image_scale_mode: final_config.image_scale_mode,
             image_background: final_config.image_background,
             show_guide_overlay: false,
+            show_markdown_outline: false,
+            markdown_outline_selected: 0,
             esc_timer: None,
             pending_action: None,
             pending_refresh: false,
@@ -2052,12 +2060,22 @@ impl App {
         }
     }
 
+    pub(crate) fn markdown_preview_active(&self) -> bool {
+        self.preview_is_markdown
+            && self.preview_markdown_mode == MarkdownPreviewMode::Rendered
+            && self.preview_pane_mode() == PreviewPaneMode::Preview
+            && !self.has_image_preview()
+            && self.external_preview_state.is_none()
+            && self.matched_previewer.is_none()
+    }
+
     /// True while a modal or popup is drawn above the normal panes. Image
     /// previews are suspended in that state so terminal graphics protocols
     /// cannot cover the popup or leave stale cells behind.
     pub fn modal_overlay_open(&self) -> bool {
         self.action_menu_open
             || self.show_guide_overlay
+            || self.show_markdown_outline
             || self.file_info.is_some()
             || self.waiting_to_quit
             || self.pending_delete_confirm.is_some()
@@ -2426,6 +2444,7 @@ impl App {
     fn marquee_modal_open(&self) -> bool {
         self.waiting_to_quit
             || self.show_guide_overlay
+            || self.show_markdown_outline
             || self.file_info.is_some()
             || self.action_menu_open
             || self.input_mode != InputMode::Normal
@@ -2547,6 +2566,9 @@ impl App {
         self.original_image = None;
         self.preview_is_markdown = false;
         self.preview_markdown_doc = None;
+        self.preview_markdown_width = None;
+        self.preview_markdown_pending_width = None;
+        self.show_markdown_outline = false;
         self.clear_preview_lines();
         if syntax.as_deref() == Some("none")
             || self.preview_content.len() > MAX_SYNTAX_HIGHLIGHT_BYTES
@@ -2583,11 +2605,23 @@ impl App {
         self.preview_loading = None;
     }
 
+    pub(crate) fn preview_markdown_content_width(inner_width: u16) -> u16 {
+        if inner_width > 1 {
+            inner_width - 1
+        } else {
+            inner_width.max(1)
+        }
+    }
+
+    fn preview_markdown_render_width(&self) -> u16 {
+        let (inner_width, _) = self.preview_inner_cells();
+        Self::preview_markdown_content_width(inner_width)
+    }
+
     fn text_preview_mode(&self, use_markdown: bool) -> TextPreviewMode {
         if use_markdown {
-            let (width, _) = self.preview_inner_cells();
             TextPreviewMode::Markdown {
-                width,
+                width: self.preview_markdown_render_width(),
                 theme_color: self.theme_color(),
             }
         } else {
@@ -2597,7 +2631,7 @@ impl App {
 
     fn render_text_preview_sync(&mut self, path: &Path, use_markdown: bool) {
         if use_markdown {
-            let (width, _) = self.preview_inner_cells();
+            let width = self.preview_markdown_render_width();
             let document = crate::tui::markdown::render_markdown(
                 &self.preview_content,
                 MarkdownRenderOptions {
@@ -2607,6 +2641,8 @@ impl App {
             );
             self.preview_lines = document.lines.clone();
             self.preview_markdown_doc = Some(document);
+            self.preview_markdown_width = Some(width);
+            self.preview_markdown_pending_width = None;
             self.preview_paragraph_cache = None;
         } else {
             self.ensure_syntax_highlighter();
@@ -2616,6 +2652,9 @@ impl App {
                 self.preview_paragraph_cache = None;
             }
             self.preview_markdown_doc = None;
+            self.preview_markdown_width = None;
+            self.preview_markdown_pending_width = None;
+            self.show_markdown_outline = false;
         }
         self.preview_loading = None;
     }
@@ -2628,6 +2667,9 @@ impl App {
         self.original_image = None;
         self.preview_is_markdown = crate::tui::markdown::is_markdown_path(path);
         self.preview_markdown_doc = None;
+        self.preview_markdown_width = None;
+        self.preview_markdown_pending_width = None;
+        self.show_markdown_outline = false;
         self.clear_preview_lines();
         // Keep very large text previews responsive.
         if self.preview_content.len() > MAX_SYNTAX_HIGHLIGHT_BYTES {
@@ -2643,11 +2685,15 @@ impl App {
                     started_at: Instant::now(),
                 });
             }
+            let mode = self.text_preview_mode(use_markdown);
+            if let TextPreviewMode::Markdown { width, .. } = &mode {
+                self.preview_markdown_pending_width = Some(*width);
+            }
             service.request_highlight(HighlightRequest {
                 request_id: self.preview_request_id,
                 path: path.to_path_buf(),
                 content: self.preview_content.clone(),
-                mode: self.text_preview_mode(use_markdown),
+                mode,
             });
             return;
         }
@@ -2677,6 +2723,9 @@ impl App {
         };
         self.clear_preview_lines();
         self.preview_markdown_doc = None;
+        self.preview_markdown_width = None;
+        self.preview_markdown_pending_width = None;
+        self.show_markdown_outline = false;
         let use_markdown = self.preview_markdown_mode == MarkdownPreviewMode::Rendered;
         if let Some(service) = self.preview_service.clone() {
             self.preview_request_id = self.preview_request_id.wrapping_add(1);
@@ -2684,11 +2733,15 @@ impl App {
                 path: path.clone(),
                 started_at: Instant::now(),
             });
+            let mode = self.text_preview_mode(use_markdown);
+            if let TextPreviewMode::Markdown { width, .. } = &mode {
+                self.preview_markdown_pending_width = Some(*width);
+            }
             service.request_highlight(HighlightRequest {
                 request_id: self.preview_request_id,
                 path,
                 content: self.preview_content.clone(),
-                mode: self.text_preview_mode(use_markdown),
+                mode,
             });
             return true;
         }
@@ -2707,15 +2760,152 @@ impl App {
     /// highlighted lines every frame.
     pub fn preview_paragraph(&mut self) -> Option<&ratatui::widgets::Paragraph<'static>> {
         if !self.preview_lines.is_empty() && self.preview_paragraph_cache.is_none() {
-            self.preview_paragraph_cache = Some(
-                ratatui::widgets::Paragraph::new(self.preview_lines.clone())
-                    .wrap(ratatui::widgets::Wrap { trim: false }),
-            );
+            let paragraph = ratatui::widgets::Paragraph::new(self.preview_lines.clone());
+            let paragraph = if self
+                .preview_markdown_doc
+                .as_ref()
+                .is_some_and(|doc| doc.prewrapped)
+            {
+                paragraph
+            } else {
+                paragraph.wrap(ratatui::widgets::Wrap { trim: false })
+            };
+            self.preview_paragraph_cache = Some(paragraph);
         }
         if let Some(paragraph) = self.preview_paragraph_cache.take() {
             self.preview_paragraph_cache = Some(paragraph.scroll((self.preview_scroll, 0)));
         }
         self.preview_paragraph_cache.as_ref()
+    }
+
+    pub fn request_markdown_resize(&mut self, target_width: u16) -> bool {
+        if !self.markdown_preview_active() || self.preview_markdown_doc.is_none() {
+            return false;
+        }
+        let target_width = target_width.max(1);
+        if self.preview_markdown_width == Some(target_width)
+            || self.preview_markdown_pending_width == Some(target_width)
+        {
+            return false;
+        }
+        let Some(path) = self.current_preview_path() else {
+            return false;
+        };
+        if self.preview_content.len() > MAX_SYNTAX_HIGHLIGHT_BYTES {
+            return false;
+        }
+        self.preview_markdown_pending_width = Some(target_width);
+        if let Some(service) = self.preview_service.clone() {
+            service.request_highlight(HighlightRequest {
+                request_id: self.preview_request_id,
+                path,
+                content: self.preview_content.clone(),
+                mode: TextPreviewMode::Markdown {
+                    width: target_width,
+                    theme_color: self.theme_color(),
+                },
+            });
+            return true;
+        }
+        let (inner_width, inner_height) = self.preview_inner_cells();
+        let old_scroll = self.preview_scroll;
+        let old_max_scroll = self.preview_text_max_scroll(inner_width, inner_height);
+        let document = crate::tui::markdown::render_markdown(
+            &self.preview_content,
+            MarkdownRenderOptions {
+                width: target_width,
+                theme_color: self.theme_color(),
+            },
+        );
+        self.preview_lines = document.lines.clone();
+        self.preview_markdown_doc = Some(document);
+        self.preview_paragraph_cache = None;
+        self.preview_markdown_width = Some(target_width);
+        self.preview_markdown_pending_width = None;
+        let new_max_scroll = self.preview_text_max_scroll(inner_width, inner_height);
+        self.preview_scroll = Self::scaled_scroll(old_scroll, old_max_scroll, new_max_scroll);
+        true
+    }
+
+    pub fn jump_markdown_heading(&mut self, forward: bool) -> bool {
+        if !self.markdown_preview_active() {
+            return false;
+        }
+        let Some(doc) = self.preview_markdown_doc.as_ref() else {
+            return false;
+        };
+        if doc.headings.is_empty() {
+            return false;
+        }
+        let current = self.preview_scroll as usize;
+        let target = if forward {
+            doc.headings
+                .iter()
+                .filter(|heading| heading.line_index > current)
+                .map(|heading| heading.line_index)
+                .min()
+        } else {
+            doc.headings
+                .iter()
+                .filter(|heading| heading.line_index < current)
+                .map(|heading| heading.line_index)
+                .max()
+        };
+        let Some(target) = target else {
+            return false;
+        };
+        let (width, height) = self.preview_inner_cells();
+        let max_scroll = self.preview_text_max_scroll(width, height);
+        let new_scroll = target.min(max_scroll as usize).min(u16::MAX as usize) as u16;
+        if new_scroll == self.preview_scroll {
+            return false;
+        }
+        self.preview_scroll = new_scroll;
+        true
+    }
+
+    pub fn jump_to_markdown_heading(&mut self, index: usize) -> bool {
+        if !self.markdown_preview_active() {
+            return false;
+        }
+        let Some(target) = self
+            .preview_markdown_doc
+            .as_ref()
+            .and_then(|doc| doc.headings.get(index))
+            .map(|heading| heading.line_index)
+        else {
+            return false;
+        };
+        let (width, height) = self.preview_inner_cells();
+        let max_scroll = self.preview_text_max_scroll(width, height);
+        let new_scroll = target.min(max_scroll as usize).min(u16::MAX as usize) as u16;
+        let changed = new_scroll != self.preview_scroll;
+        self.preview_scroll = new_scroll;
+        changed
+    }
+
+    pub fn open_markdown_outline(&mut self) -> bool {
+        if !self.markdown_preview_active() {
+            return false;
+        }
+        let Some(doc) = self.preview_markdown_doc.as_ref() else {
+            return false;
+        };
+        if doc.headings.is_empty() {
+            self.notify(NotificationLevel::Info, "No headings in this document");
+            return false;
+        }
+        let scroll = self.preview_scroll as usize;
+        let selected = doc
+            .headings
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, heading)| heading.line_index.abs_diff(scroll))
+            .map(|(index, _)| index)
+            .unwrap_or(0);
+        self.markdown_outline_selected = selected;
+        self.show_markdown_outline = true;
+        true
     }
 
     fn get_hex_dump(&self, data: &[u8]) -> String {
@@ -4315,6 +4505,9 @@ impl App {
         self.preview_pending_key = None;
         self.preview_is_markdown = false;
         self.preview_markdown_doc = None;
+        self.preview_markdown_width = None;
+        self.preview_markdown_pending_width = None;
+        self.show_markdown_outline = false;
         self.clear_preview_lines();
         self.preview_scroll = 0;
         match data {
@@ -4364,6 +4557,9 @@ impl App {
         self.clear_preview_lines();
         self.preview_is_markdown = false;
         self.preview_markdown_doc = None;
+        self.preview_markdown_width = None;
+        self.preview_markdown_pending_width = None;
+        self.show_markdown_outline = false;
         self.original_image = Some(image);
         self.preview_image = None;
         self.preview_render_key = None;
@@ -4411,6 +4607,9 @@ impl App {
                 self.preview_loading = None;
                 self.preview_is_markdown = false;
                 self.preview_markdown_doc = None;
+                self.preview_markdown_width = None;
+                self.preview_markdown_pending_width = None;
+                self.show_markdown_outline = false;
                 self.clear_preview_lines();
                 self.preview_content = error;
                 true
@@ -4480,6 +4679,9 @@ impl App {
         }
         self.preview_lines = lines;
         self.preview_markdown_doc = None;
+        self.preview_markdown_width = None;
+        self.preview_markdown_pending_width = None;
+        self.show_markdown_outline = false;
         self.preview_paragraph_cache = None;
         self.clamp_preview_scroll();
         if self
@@ -4491,6 +4693,18 @@ impl App {
             self.preview_loading = None;
         }
         true
+    }
+
+    fn scaled_scroll(old_scroll: u16, old_max_scroll: u16, new_max_scroll: u16) -> u16 {
+        if new_max_scroll == 0 {
+            return 0;
+        }
+        if old_max_scroll == 0 || old_scroll == 0 {
+            return 0;
+        }
+        let old_scroll = old_scroll.min(old_max_scroll);
+        let scaled = ((old_scroll as f64 / old_max_scroll as f64) * new_max_scroll as f64).round();
+        (scaled.max(0.0) as u16).min(new_max_scroll)
     }
 
     pub fn apply_markdown_rendered(
@@ -4506,12 +4720,39 @@ impl App {
         if self.current_preview_path().as_ref() != Some(&path) {
             return false;
         }
-        let _ = width;
+        if !self.preview_is_markdown || self.preview_markdown_mode != MarkdownPreviewMode::Rendered
+        {
+            return false;
+        }
+        if let Some(pending_width) = self.preview_markdown_pending_width {
+            if pending_width != width {
+                return false;
+            }
+        } else if let Some(existing_width) = self.preview_markdown_width {
+            if existing_width != width {
+                return false;
+            }
+        }
+        let was_resize = self.preview_markdown_doc.is_some();
+        let old_scroll = self.preview_scroll;
+        let (inner_width, inner_height) = self.preview_inner_cells();
+        let old_max_scroll = if was_resize {
+            self.preview_text_max_scroll(inner_width, inner_height)
+        } else {
+            0
+        };
         self.preview_is_markdown = true;
         self.preview_lines = document.lines.clone();
         self.preview_markdown_doc = Some(document);
         self.preview_paragraph_cache = None;
-        self.clamp_preview_scroll();
+        self.preview_markdown_width = Some(width);
+        self.preview_markdown_pending_width = None;
+        if was_resize {
+            let new_max_scroll = self.preview_text_max_scroll(inner_width, inner_height);
+            self.preview_scroll = Self::scaled_scroll(old_scroll, old_max_scroll, new_max_scroll);
+        } else {
+            self.clamp_preview_scroll();
+        }
         if self
             .preview_loading
             .as_ref()
@@ -4994,6 +5235,9 @@ impl App {
         self.clear_preview_lines();
         self.preview_is_markdown = false;
         self.preview_markdown_doc = None;
+        self.preview_markdown_width = None;
+        self.preview_markdown_pending_width = None;
+        self.show_markdown_outline = false;
         self.preview_scroll = 0;
         self.preview_loading = None;
         self.matched_previewer = None;
@@ -5428,6 +5672,13 @@ impl App {
     }
 
     pub(crate) fn preview_text_total_lines(&self, width: u16) -> usize {
+        if self
+            .preview_markdown_doc
+            .as_ref()
+            .is_some_and(|doc| doc.prewrapped)
+        {
+            return self.preview_lines.len();
+        }
         let width = width.max(1);
         if !self.preview_lines.is_empty() {
             crate::tui::ui::wrapped_line_count_for_lines(&self.preview_lines, width)
@@ -5439,6 +5690,13 @@ impl App {
     pub(crate) fn preview_text_content_width(&self, inner_width: u16, inner_height: u16) -> u16 {
         if inner_width == 0 {
             return 0;
+        }
+        if self
+            .preview_markdown_doc
+            .as_ref()
+            .is_some_and(|doc| doc.prewrapped)
+        {
+            return Self::preview_markdown_content_width(inner_width);
         }
         if inner_width > 1 && self.preview_text_total_lines(inner_width) > inner_height as usize {
             inner_width - 1
@@ -5850,6 +6108,9 @@ impl App {
         self.preview_content.clear();
         self.preview_is_markdown = false;
         self.preview_markdown_doc = None;
+        self.preview_markdown_width = None;
+        self.preview_markdown_pending_width = None;
+        self.show_markdown_outline = false;
         self.clear_preview_lines();
         self.external_prompt_yes_rect = None;
         self.external_prompt_no_rect = None;
@@ -9549,6 +9810,65 @@ mod tests {
 
         app.preview_area = Rect::new(0, 0, 3, 4);
         assert_eq!(app.preview_inner_cells(), (1, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn scaled_scroll_handles_edge_cases() {
+        assert_eq!(App::scaled_scroll(0, 100, 200), 0);
+        assert_eq!(App::scaled_scroll(50, 100, 200), 100);
+        assert_eq!(App::scaled_scroll(100, 100, 200), 200);
+        assert_eq!(App::scaled_scroll(100, 100, 0), 0);
+        assert_eq!(App::scaled_scroll(50, 0, 100), 0);
+        assert_eq!(App::scaled_scroll(0, 0, 0), 0);
+        assert_eq!(App::scaled_scroll(150, 100, 200), 200);
+        assert_eq!(App::scaled_scroll(25, 100, 50), 13);
+        assert_eq!(App::scaled_scroll(u16::MAX, u16::MAX, u16::MAX), u16::MAX);
+        assert_eq!(App::scaled_scroll(1, 1, 0), 0);
+        assert_eq!(App::scaled_scroll(1, 1, 1), 1);
+    }
+
+    #[tokio::test]
+    async fn render_text_preview_sync_non_markdown_clears_outline_and_markdown_state() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let db_dir = tempfile::tempdir()?;
+        let path = dir.path().join("note.txt");
+        std::fs::write(&path, "plain text\n")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.refresh().await?;
+        app.preview_content = "plain text\n".to_string();
+        app.preview_is_markdown = true;
+        app.preview_markdown_doc = Some(crate::tui::markdown::render_markdown(
+            "# Heading\n",
+            crate::tui::markdown::MarkdownRenderOptions {
+                width: 40,
+                theme_color: Color::Yellow,
+            },
+        ));
+        app.preview_markdown_width = Some(40);
+        app.preview_markdown_pending_width = Some(30);
+        app.show_markdown_outline = true;
+        app.markdown_outline_selected = 1;
+        app.preview_loading = Some(PreviewLoading {
+            path: path.clone(),
+            started_at: Instant::now(),
+        });
+
+        app.render_text_preview_sync(&path, false);
+        assert!(!app.show_markdown_outline);
+        assert!(app.preview_markdown_doc.is_none());
+        assert_eq!(app.preview_markdown_width, None);
+        assert_eq!(app.preview_markdown_pending_width, None);
+        assert!(app.preview_loading.is_none());
+        assert!(!app.preview_lines.is_empty());
         Ok(())
     }
 

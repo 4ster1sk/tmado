@@ -241,6 +241,41 @@ fn e2e_markdown_preview_rendered_and_raw_toggle() -> Result<()> {
 }
 
 #[test]
+fn e2e_markdown_table_and_outline_modal() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let cwd = root.path().join("cwd");
+    fs::create_dir_all(&cwd)?;
+    fs::write(
+        cwd.join("a_doc.md"),
+        "# First Heading\n\n| Name | Value |\n| :--- | ---: |\n| alpha | 1 |\n\n## Second Heading\n\nParagraph body.\n",
+    )?;
+
+    let mut session = TuiSession::spawn(root, &cwd, None)?;
+    session.wait_for(Duration::from_secs(5), |s| {
+        s.contains("First Heading")
+            && s.contains("┌")
+            && s.contains("Name")
+            && s.contains("alpha")
+            && s.contains("[MD]")
+    })?;
+    session.send(b"\t")?;
+    session.send(b"o")?;
+    session.wait_for(Duration::from_secs(5), |s| {
+        s.contains("Outline") && s.contains("H1 First Heading") && s.contains("H2 Second Heading")
+    })?;
+    session.send(b"\x1b")?;
+    session.wait_for(Duration::from_secs(5), |s| !s.contains("Outline"))?;
+    session.send(b"o")?;
+    session.wait_for(Duration::from_secs(5), |s| s.contains("H1 First Heading"))?;
+    session.send(b"\r")?;
+    session.wait_for(Duration::from_secs(5), |s| !s.contains("H1 First Heading"))?;
+    session.send(b"\t")?;
+    session.send(b"q")?;
+    session.wait_exit(Duration::from_secs(3))?;
+    Ok(())
+}
+
+#[test]
 fn e2e_copy_to_explicit_destination_name() -> Result<()> {
     let root = tempfile::tempdir()?;
     let cwd = root.path().join("cwd");

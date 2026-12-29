@@ -46,6 +46,7 @@ use components::file_info::FileInfoComponent;
 use components::guide_overlay::GuideOverlayComponent;
 use components::input_box::InputBoxComponent;
 use components::loading_popup::LoadingPopupComponent;
+use components::markdown_outline::MarkdownOutlineComponent;
 use components::preview::PreviewComponent;
 use components::quit_confirm::QuitConfirmComponent;
 use components::search::SearchComponent;
@@ -315,6 +316,7 @@ async fn run_app(
     let mut action_menu = ActionMenuComponent::new();
     let mut guide_overlay = GuideOverlayComponent::new();
     let mut file_info = FileInfoComponent::new();
+    let mut markdown_outline = MarkdownOutlineComponent::new();
     let mut input_box = InputBoxComponent::new();
     let mut action_form = ActionFormComponent::new();
     let mut duplicate = DuplicateComponent::new();
@@ -414,6 +416,7 @@ async fn run_app(
                 input_box.draw(f, f.area(), &mut app);
                 guide_overlay.draw(f, f.area(), &mut app);
                 file_info.draw(f, f.area(), &mut app);
+                markdown_outline.draw(f, f.area(), &mut app);
                 quit_confirm.draw(f, f.area(), &mut app);
                 delete_confirm.draw(f, f.area(), &mut app);
                 loading_popup.draw(f, f.area(), &mut app);
@@ -545,6 +548,13 @@ async fn run_app(
                     }
                     if app.file_info.is_some() {
                         let msg = file_info.handle_event(&event, &mut app).await?;
+                        if handle_message(&mut app, msg) {
+                            break;
+                        }
+                        continue;
+                    }
+                    if app.show_markdown_outline {
+                        let msg = markdown_outline.handle_event(&event, &mut app).await?;
                         if handle_message(&mut app, msg) {
                             break;
                         }
@@ -1141,6 +1151,8 @@ fn active_input_layer(app: &App) -> InputLayer {
         InputLayer::Guide
     } else if app.file_info.is_some() {
         InputLayer::FileInfo
+    } else if app.show_markdown_outline {
+        InputLayer::MarkdownOutline
     } else if app.action_menu_open {
         InputLayer::ActionMenu
     } else if app.input_mode == InputMode::Action {
@@ -1203,10 +1215,12 @@ fn handle_global_escape(app: &mut App) {
     app.waiting_to_quit = false;
     app.notifications.dismiss_all();
     let had_modal = app.show_guide_overlay
+        || app.show_markdown_outline
         || app.file_info.is_some()
         || app.action_menu_open
         || app.input_mode != InputMode::Normal;
     app.show_guide_overlay = false;
+    app.show_markdown_outline = false;
     app.file_info = None;
     app.action_menu_open = false;
     app.input_mode = InputMode::Normal;
@@ -5005,6 +5019,9 @@ mod tests {
         app.show_guide_overlay = true;
         assert_eq!(active_input_layer(&app), InputLayer::Guide);
         app.show_guide_overlay = false;
+        app.show_markdown_outline = true;
+        assert_eq!(active_input_layer(&app), InputLayer::MarkdownOutline);
+        app.show_markdown_outline = false;
         app.action_menu_open = true;
         assert_eq!(active_input_layer(&app), InputLayer::ActionMenu);
         app.action_menu_open = false;
@@ -9504,6 +9521,1065 @@ auto_load = "none"
         assert_eq!(app.active_tab, 1);
         assert_eq!(app.active_transfer_conflicts, Some(task));
         assert!(app.transfer_conflicts.contains_key(&task));
+        Ok(())
+    }
+    fn long_markdown_document() -> String {
+        let mut content = String::from("# One\n\n");
+        for i in 0..8 {
+            content.push_str(&format!("Paragraph number {i} for scrolling.\n\n"));
+        }
+        content.push_str("## Two\n\n");
+        for i in 8..16 {
+            content.push_str(&format!("Paragraph number {i} for scrolling.\n\n"));
+        }
+        content.push_str("### Three\n\n");
+        for i in 16..24 {
+            content.push_str(&format!("Paragraph number {i} for scrolling.\n\n"));
+        }
+        content
+    }
+
+    #[tokio::test]
+    async fn test_markdown_resize_coalesces_without_flicker_and_preserves_scroll_ratio(
+    ) -> Result<()> {
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::Component;
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file = dir.path().join("long.md");
+        let mut content = String::new();
+        for i in 0..80 {
+            content.push_str(&format!(
+                "Paragraph {i} with enough words to wrap across multiple lines at narrow widths.\n\n"
+            ));
+        }
+        std::fs::write(&file, &content)?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.config.preview.delay_ms = 0;
+        app.config.preview.loading_animation = false;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.preview_area = Rect::new(0, 0, 40, 12);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(200);
+        app.attach_preview_service(tx);
+        app.preview_service
+            .as_ref()
+            .unwrap()
+            .set_markdown_delay_ms(120);
+        app.refresh().await?;
+        select_path(&mut app, &file);
+        app.update_preview().await?;
+        wait_for_preview(&mut app, &mut rx, |app| {
+            app.preview_is_markdown
+                && app.preview_markdown_doc.is_some()
+                && app.preview_markdown_width == Some(37)
+                && !app.preview_lines.is_empty()
+                && app.preview_loading.is_none()
+        })
+        .await?;
+
+        let old_line_count = app.preview_lines.len();
+        let old_max_scroll = old_line_count.saturating_sub(10) as u16;
+        assert!(old_max_scroll > 2, "test document too short");
+        let old_scroll = old_max_scroll / 2;
+        app.preview_scroll = old_scroll;
+        let mut preview = PreviewComponent::new();
+
+        for width in [34u16, 32, 30] {
+            app.preview_area = Rect::new(0, 0, width, 12);
+            let mut terminal = ratatui::Terminal::new(TestBackend::new(width, 12))?;
+            terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
+            // The previous rendered document remains visible until the new
+            // resize result arrives (no flicker).
+            assert_eq!(app.preview_lines.len(), old_line_count);
+            assert!(app.preview_markdown_doc.is_some());
+            assert_eq!(app.preview_markdown_width, Some(37));
+            assert_eq!(app.preview_scroll, old_scroll);
+        }
+        assert_eq!(app.preview_markdown_pending_width, Some(27));
+
+        wait_for_preview(&mut app, &mut rx, |app| {
+            app.preview_markdown_width == Some(27)
+                && app.preview_markdown_pending_width.is_none()
+                && app.preview_markdown_doc.is_some()
+                && app.preview_loading.is_none()
+        })
+        .await?;
+        let new_max_scroll = app.preview_text_max_scroll(28, 10);
+        let expected =
+            ((old_scroll as f64 / old_max_scroll as f64) * new_max_scroll as f64).round() as u16;
+        assert_eq!(app.preview_scroll, expected.min(new_max_scroll));
+        assert!(app.preview_scroll > 0);
+        assert!(app.preview_scroll <= new_max_scroll);
+        assert_eq!(app.service_stats_for_test().highlighted, 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_markdown_heading_jump_keys_and_bounds() -> Result<()> {
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::{Component, Message};
+        use crate::tui::events::PreviewData;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file = dir.path().join("headings.md");
+        let content = long_markdown_document();
+        std::fs::write(&file, &content)?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.refresh().await?;
+        select_path(&mut app, &file);
+        app.preview_area = Rect::new(0, 0, 60, 12);
+        app.apply_preview_data(file.clone(), PreviewData::Text(content.clone()));
+        assert!(app.preview_markdown_doc.is_some());
+        let headings: Vec<usize> = app
+            .preview_markdown_doc
+            .as_ref()
+            .unwrap()
+            .headings
+            .iter()
+            .map(|heading| heading.line_index)
+            .collect();
+        assert_eq!(headings.len(), 3);
+        let max_scroll = app.preview_text_max_scroll(58, 10);
+        assert!(
+            headings[2] < max_scroll as usize,
+            "{:?} max={}",
+            headings,
+            max_scroll
+        );
+
+        let mut preview = PreviewComponent::new();
+        let key = |ch: char| Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        app.preview_scroll = 0;
+        assert!(matches!(
+            preview.handle_event(&key(']'), &mut app).await?,
+            Message::Consume
+        ));
+        assert_eq!(app.preview_scroll as usize, headings[1]);
+        assert!(matches!(
+            preview.handle_event(&key(']'), &mut app).await?,
+            Message::Consume
+        ));
+        assert_eq!(app.preview_scroll as usize, headings[2]);
+        assert!(matches!(
+            preview.handle_event(&key(']'), &mut app).await?,
+            Message::Consume
+        ));
+        assert_eq!(app.preview_scroll as usize, headings[2]);
+
+        assert!(matches!(
+            preview.handle_event(&key('['), &mut app).await?,
+            Message::Consume
+        ));
+        assert_eq!(app.preview_scroll as usize, headings[1]);
+        assert!(matches!(
+            preview.handle_event(&key('['), &mut app).await?,
+            Message::Consume
+        ));
+        assert_eq!(app.preview_scroll as usize, headings[0]);
+        assert!(matches!(
+            preview.handle_event(&key('['), &mut app).await?,
+            Message::Consume
+        ));
+        assert_eq!(app.preview_scroll, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_markdown_outline_modal_keyboard_mouse_and_no_headings_notice() -> Result<()> {
+        use crate::tui::components::markdown_outline::MarkdownOutlineComponent;
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::Component;
+        use crate::tui::events::PreviewData;
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file = dir.path().join("outline.md");
+        let content = long_markdown_document();
+        std::fs::write(&file, &content)?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.refresh().await?;
+        select_path(&mut app, &file);
+        app.preview_area = Rect::new(0, 0, 60, 12);
+        app.apply_preview_data(file.clone(), PreviewData::Text(content.clone()));
+        let headings: Vec<usize> = app
+            .preview_markdown_doc
+            .as_ref()
+            .unwrap()
+            .headings
+            .iter()
+            .map(|heading| heading.line_index)
+            .collect();
+
+        let mut preview = PreviewComponent::new();
+        let mut outline = MarkdownOutlineComponent::new();
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24))?;
+        let key = |code: KeyCode| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+
+        assert!(matches!(
+            preview
+                .handle_event(&key(KeyCode::Char('o')), &mut app)
+                .await?,
+            crate::tui::components::Message::Consume
+        ));
+        assert!(app.show_markdown_outline);
+        assert_eq!(active_input_layer(&app), InputLayer::MarkdownOutline);
+        assert!(app.modal_overlay_hides_image_preview());
+
+        terminal.draw(|f| outline.draw(f, f.area(), &mut app))?;
+        let buffer_text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(buffer_text.contains("Outline"), "{}", buffer_text);
+        assert!(buffer_text.contains("H1 One"), "{}", buffer_text);
+        assert!(buffer_text.contains("H2 Two"), "{}", buffer_text);
+        assert!(outline.last_area().is_some());
+        assert!(outline.close_rect().is_some());
+        assert!(outline.last_window().is_some());
+        assert_eq!(app.markdown_outline_selected, 0);
+
+        outline.handle_event(&key(KeyCode::Down), &mut app).await?;
+        assert_eq!(app.markdown_outline_selected, 1);
+        outline.handle_event(&key(KeyCode::Enter), &mut app).await?;
+        assert!(!app.show_markdown_outline);
+        assert_eq!(app.preview_scroll as usize, headings[1]);
+
+        // Esc closes.
+        assert!(app.open_markdown_outline());
+        outline.handle_event(&key(KeyCode::Esc), &mut app).await?;
+        assert!(!app.show_markdown_outline);
+
+        // 'o' toggles closed.
+        assert!(app.open_markdown_outline());
+        outline
+            .handle_event(&key(KeyCode::Char('o')), &mut app)
+            .await?;
+        assert!(!app.show_markdown_outline);
+
+        // [x] close button closes.
+        assert!(app.open_markdown_outline());
+        terminal.draw(|f| outline.draw(f, f.area(), &mut app))?;
+        let close = outline.close_rect().expect("close button rect");
+        outline
+            .handle_event(
+                &Event::Mouse(mouse_left_down(close.x + 1, close.y)),
+                &mut app,
+            )
+            .await?;
+        assert!(!app.show_markdown_outline);
+
+        // Outside click does not close.
+        assert!(app.open_markdown_outline());
+        terminal.draw(|f| outline.draw(f, f.area(), &mut app))?;
+        let area = outline.last_area().expect("outline area");
+        let outside_x = if area.x > 0 { 0 } else { area.right() };
+        let outside_y = if area.y > 0 { 0 } else { area.bottom() };
+        outline
+            .handle_event(
+                &Event::Mouse(mouse_left_down(outside_x, outside_y)),
+                &mut app,
+            )
+            .await?;
+        assert!(app.show_markdown_outline);
+        app.show_markdown_outline = false;
+
+        // Document without headings notifies Info and does not open.
+        app.apply_preview_data(
+            file.clone(),
+            PreviewData::Text("Just a paragraph.\n".into()),
+        );
+        assert!(!app.open_markdown_outline());
+        assert!(!app.show_markdown_outline);
+        let notice = app.notifications.current().expect("notification");
+        assert_eq!(
+            notice.level,
+            crate::tui::notifications::NotificationLevel::Info
+        );
+        assert_eq!(notice.message, "No headings in this document");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_markdown_rendered_apply_rejects_stale_results() -> Result<()> {
+        use crate::core::config::MarkdownPreviewMode;
+        use crate::tui::events::PreviewData;
+        use crate::tui::markdown::{render_markdown, MarkdownRenderOptions};
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file = dir.path().join("note.md");
+        let other = dir.path().join("other.md");
+        std::fs::write(&file, "# One\n\nBody paragraph\n")?;
+        std::fs::write(&other, "# Other\n")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.preview_area = Rect::new(0, 0, 60, 20);
+        app.refresh().await?;
+        select_path(&mut app, &file);
+        app.apply_preview_data(
+            file.clone(),
+            PreviewData::Text("# One\n\nBody paragraph\n".into()),
+        );
+        assert!(app.preview_is_markdown);
+        assert!(app.preview_markdown_doc.is_some());
+        let request_id = app.preview_request_id;
+        let original_width = app.preview_markdown_width.expect("width");
+        assert_eq!(original_width, App::preview_markdown_content_width(58));
+        let original_title = app.preview_markdown_doc.as_ref().unwrap().headings[0]
+            .title
+            .clone();
+        let stale_doc = render_markdown(
+            "# Stale\n",
+            MarkdownRenderOptions {
+                width: 20,
+                theme_color: Color::Yellow,
+            },
+        );
+        app.preview_scroll = 1;
+        app.preview_loading = Some(crate::tui::app::PreviewLoading {
+            path: file.clone(),
+            started_at: std::time::Instant::now(),
+        });
+        let assert_unchanged = |app: &App| {
+            assert_eq!(app.preview_markdown_width, Some(original_width));
+            assert_eq!(app.preview_markdown_pending_width, None);
+            assert_eq!(
+                app.preview_markdown_doc.as_ref().unwrap().headings[0].title,
+                original_title
+            );
+            assert_eq!(app.preview_scroll, 1);
+            assert!(app.preview_loading.is_some());
+        };
+
+        assert!(!app.apply_markdown_rendered(
+            request_id.wrapping_add(1),
+            file.clone(),
+            original_width.saturating_sub(1).max(1),
+            stale_doc.clone(),
+        ));
+        assert_unchanged(&app);
+
+        assert!(!app.apply_markdown_rendered(
+            request_id,
+            other.clone(),
+            original_width.saturating_sub(1).max(1),
+            stale_doc.clone(),
+        ));
+        assert_unchanged(&app);
+
+        app.preview_markdown_pending_width = Some(30);
+        assert!(!app.apply_markdown_rendered(request_id, file.clone(), 25, stale_doc.clone(),));
+        assert_eq!(app.preview_markdown_pending_width, Some(30));
+        app.preview_markdown_pending_width = None;
+        assert_eq!(app.preview_markdown_width, Some(original_width));
+        assert_eq!(
+            app.preview_markdown_doc.as_ref().unwrap().headings[0].title,
+            original_title
+        );
+        assert_eq!(app.preview_scroll, 1);
+
+        let stale_width = original_width.saturating_sub(1).max(1);
+        assert!(!app.apply_markdown_rendered(
+            request_id,
+            file.clone(),
+            stale_width,
+            stale_doc.clone(),
+        ));
+        assert_unchanged(&app);
+
+        app.preview_loading = None;
+        assert!(app.toggle_markdown_preview_mode());
+        assert_eq!(app.preview_markdown_mode, MarkdownPreviewMode::Raw);
+        let raw_scroll = app.preview_scroll;
+        assert!(!app.apply_markdown_rendered(
+            request_id,
+            file.clone(),
+            original_width,
+            stale_doc.clone(),
+        ));
+        assert_eq!(app.preview_markdown_mode, MarkdownPreviewMode::Raw);
+        assert!(app.preview_markdown_doc.is_none());
+        assert_eq!(app.preview_markdown_width, None);
+        assert_eq!(app.preview_markdown_pending_width, None);
+        assert_eq!(app.preview_scroll, raw_scroll);
+
+        // Initial render is accepted when both width and pending width are None.
+        app.preview_markdown_mode = MarkdownPreviewMode::Rendered;
+        app.preview_is_markdown = true;
+        app.preview_markdown_doc = None;
+        app.preview_markdown_width = None;
+        app.preview_markdown_pending_width = None;
+        app.preview_scroll = 0;
+        app.preview_loading = Some(crate::tui::app::PreviewLoading {
+            path: file.clone(),
+            started_at: std::time::Instant::now(),
+        });
+        assert!(app.apply_markdown_rendered(request_id, file.clone(), 20, stale_doc.clone(),));
+        assert_eq!(app.preview_markdown_width, Some(20));
+        assert_eq!(app.preview_markdown_pending_width, None);
+        assert_eq!(
+            app.preview_markdown_doc.as_ref().unwrap().headings[0].title,
+            "Stale"
+        );
+        assert!(app.preview_loading.is_none());
+
+        // A matching pending width is accepted as well.
+        app.preview_markdown_doc = None;
+        app.preview_markdown_width = None;
+        app.preview_markdown_pending_width = Some(25);
+        assert!(app.apply_markdown_rendered(request_id, file.clone(), 25, stale_doc,));
+        assert_eq!(app.preview_markdown_width, Some(25));
+        assert_eq!(app.preview_markdown_pending_width, None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_markdown_preview_active_guards_and_inactive_keys() -> Result<()> {
+        use crate::core::config::MarkdownPreviewMode;
+        use crate::core::previewer::{
+            MatchedPreviewer, PreviewerConfig, PreviewerRule, PreviewerSource,
+        };
+        use crate::tui::app::ExternalPreviewPaneState;
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::{Component, Message};
+        use crate::tui::events::PreviewData;
+        use crate::tui::preview_service::PreviewImage;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file = dir.path().join("note.md");
+        let txt = dir.path().join("note.txt");
+        std::fs::write(&file, "# One\n\npara\n\n## Two\n\nmore\n")?;
+        std::fs::write(&txt, "plain\n")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.preview_area = Rect::new(0, 0, 60, 8);
+        app.refresh().await?;
+        select_path(&mut app, &file);
+        let mut content = String::from("# One\n\npara\n\n## Two\n\n");
+        for i in 0..8 {
+            content.push_str(&format!("more {i}\n\n"));
+        }
+        app.apply_preview_data(file.clone(), PreviewData::Text(content));
+        assert!(app.markdown_preview_active());
+        let headings: Vec<usize> = app
+            .preview_markdown_doc
+            .as_ref()
+            .unwrap()
+            .headings
+            .iter()
+            .map(|heading| heading.line_index)
+            .collect();
+        let mut preview = PreviewComponent::new();
+        let key = |ch: char| Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+
+        // Active rendered markdown still consumes the navigation keys.
+        app.preview_scroll = 0;
+        assert!(matches!(
+            preview.handle_event(&key(']'), &mut app).await?,
+            Message::Consume
+        ));
+        assert_eq!(app.preview_scroll as usize, headings[1]);
+        assert!(matches!(
+            preview.handle_event(&key('o'), &mut app).await?,
+            Message::Consume
+        ));
+        assert!(app.show_markdown_outline);
+        app.show_markdown_outline = false;
+
+        // Raw mode: keys are inactive and return Message::None.
+        assert!(app.toggle_markdown_preview_mode());
+        assert_eq!(app.preview_markdown_mode, MarkdownPreviewMode::Raw);
+        assert!(!app.markdown_preview_active());
+        app.preview_scroll = 0;
+        app.notify_clear();
+        for ch in [']', '[', 'o'] {
+            assert!(matches!(
+                preview.handle_event(&key(ch), &mut app).await?,
+                Message::None
+            ));
+        }
+        assert_eq!(app.preview_scroll, 0);
+        assert!(!app.show_markdown_outline);
+        assert!(app.notifications.current().is_none());
+        assert!(!app.jump_markdown_heading(true));
+        assert!(!app.jump_to_markdown_heading(0));
+        assert!(!app.open_markdown_outline());
+        assert!(!app.request_markdown_resize(30));
+        assert!(app.notifications.current().is_none());
+
+        // Back to Rendered for the remaining inactive-context checks.
+        assert!(app.toggle_markdown_preview_mode());
+        assert_eq!(app.preview_markdown_mode, MarkdownPreviewMode::Rendered);
+        assert!(app.markdown_preview_active());
+
+        // Edit mode (active terminal).
+        app.active_terminal = Some(test_terminal_key(&app, &file));
+        assert!(!app.markdown_preview_active());
+        app.preview_scroll = 0;
+        app.notify_clear();
+        for ch in [']', '[', 'o'] {
+            assert!(matches!(
+                preview.handle_event(&key(ch), &mut app).await?,
+                Message::None
+            ));
+        }
+        assert_eq!(app.preview_scroll, 0);
+        assert!(!app.show_markdown_outline);
+        assert!(app.notifications.current().is_none());
+        assert!(!app.jump_markdown_heading(true));
+        assert!(!app.open_markdown_outline());
+        assert!(!app.request_markdown_resize(30));
+        app.active_terminal = None;
+
+        // External preview placeholder.
+        app.external_preview_state = Some(ExternalPreviewPaneState::Placeholder);
+        assert!(!app.markdown_preview_active());
+        app.preview_scroll = 0;
+        app.notify_clear();
+        for ch in [']', '[', 'o'] {
+            assert!(matches!(
+                preview.handle_event(&key(ch), &mut app).await?,
+                Message::None
+            ));
+        }
+        assert_eq!(app.preview_scroll, 0);
+        assert!(!app.show_markdown_outline);
+        assert!(app.notifications.current().is_none());
+        assert!(!app.open_markdown_outline());
+        assert!(app.notifications.current().is_none());
+        app.external_preview_state = None;
+
+        // Image preview present.
+        app.original_image = Some(PreviewImage::new(image::DynamicImage::new_rgba8(1, 1)));
+        assert!(!app.markdown_preview_active());
+        app.preview_scroll = 0;
+        app.notify_clear();
+        for ch in [']', '[', 'o'] {
+            assert!(matches!(
+                preview.handle_event(&key(ch), &mut app).await?,
+                Message::None
+            ));
+        }
+        assert_eq!(app.preview_scroll, 0);
+        assert!(!app.show_markdown_outline);
+        assert!(!app.open_markdown_outline());
+        assert!(app.notifications.current().is_none());
+        app.original_image = None;
+
+        // Matched external previewer.
+        app.matched_previewer = Some(MatchedPreviewer {
+            rule: PreviewerRule {
+                config: PreviewerConfig {
+                    name: "md-external".to_string(),
+                    match_patterns: vec!["*.md".to_string()],
+                    ..Default::default()
+                },
+                source: PreviewerSource::Trusted(std::path::PathBuf::from("preview.toml")),
+                fingerprint: [0u8; 32],
+            },
+            overrides_user: None,
+        });
+        assert!(!app.markdown_preview_active());
+        app.preview_scroll = 0;
+        app.notify_clear();
+        for ch in [']', '[', 'o'] {
+            assert!(matches!(
+                preview.handle_event(&key(ch), &mut app).await?,
+                Message::None
+            ));
+        }
+        assert_eq!(app.preview_scroll, 0);
+        assert!(!app.show_markdown_outline);
+        assert!(!app.open_markdown_outline());
+        assert!(app.notifications.current().is_none());
+        app.matched_previewer = None;
+
+        // Non-markdown file.
+        select_path(&mut app, &txt);
+        app.apply_preview_data(txt.clone(), PreviewData::Text("plain\n".into()));
+        assert!(!app.preview_is_markdown);
+        assert!(!app.markdown_preview_active());
+        app.preview_scroll = 0;
+        app.notify_clear();
+        for ch in [']', '[', 'o'] {
+            assert!(matches!(
+                preview.handle_event(&key(ch), &mut app).await?,
+                Message::None
+            ));
+        }
+        assert_eq!(app.preview_scroll, 0);
+        assert!(!app.show_markdown_outline);
+        assert!(app.notifications.current().is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_markdown_resize_width_stable_with_scrollbar_visibility() -> Result<()> {
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::Component;
+        use crate::tui::events::PreviewData;
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let long_file = dir.path().join("long.md");
+        let short_file = dir.path().join("short.md");
+        let mut long_content = String::new();
+        for i in 0..80 {
+            long_content.push_str(&format!(
+                "Paragraph {i} with enough words to wrap across multiple lines at narrow widths.\n\n"
+            ));
+        }
+        let short_content = "# Short\n\nOne line\n";
+        std::fs::write(&long_file, &long_content)?;
+        std::fs::write(&short_file, short_content)?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.config.preview.delay_ms = 0;
+        app.config.preview.loading_animation = false;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.preview_area = Rect::new(0, 0, 40, 12);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(200);
+        app.attach_preview_service(tx);
+        app.preview_service
+            .as_ref()
+            .unwrap()
+            .set_markdown_delay_ms(0);
+        app.refresh().await?;
+        select_path(&mut app, &long_file);
+        app.apply_preview_data(long_file.clone(), PreviewData::Text(long_content));
+        wait_for_preview(&mut app, &mut rx, |app| {
+            app.preview_is_markdown
+                && app.preview_markdown_doc.is_some()
+                && app.preview_markdown_width == Some(37)
+                && app.preview_markdown_pending_width.is_none()
+                && app.preview_loading.is_none()
+        })
+        .await?;
+        let mut preview = PreviewComponent::new();
+
+        for width in [40u16, 34, 30] {
+            app.preview_area = Rect::new(0, 0, width, 12);
+            let mut terminal = ratatui::Terminal::new(TestBackend::new(width, 12))?;
+            terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
+            let inner_width = width - 2;
+            let inner_height = 10;
+            let target = App::preview_markdown_content_width(inner_width);
+            wait_for_preview(&mut app, &mut rx, |app| {
+                app.preview_markdown_width == Some(target)
+                    && app.preview_markdown_pending_width.is_none()
+                    && app.preview_markdown_doc.is_some()
+                    && app.preview_loading.is_none()
+            })
+            .await?;
+            assert!(app.preview_lines.len() > inner_height as usize);
+            assert_eq!(
+                app.preview_text_content_width(inner_width, inner_height),
+                target
+            );
+            let highlighted = app.service_stats_for_test().highlighted;
+            for _ in 0..4 {
+                terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
+            }
+            assert_eq!(app.preview_markdown_width, Some(target));
+            assert_eq!(app.preview_markdown_pending_width, None);
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            assert_eq!(app.service_stats_for_test().highlighted, highlighted);
+            assert!(rx.try_recv().is_err());
+        }
+
+        // Short document: no scrollbar needed, yet content width stays
+        // deterministic (inner_width - 1) and resizing settles once.
+        select_path(&mut app, &short_file);
+        app.apply_preview_data(short_file.clone(), PreviewData::Text(short_content.into()));
+        for width in [30u16, 40, 24] {
+            app.preview_area = Rect::new(0, 0, width, 12);
+            let mut terminal = ratatui::Terminal::new(TestBackend::new(width, 12))?;
+            let inner_width = width - 2;
+            let inner_height = 10;
+            let target = App::preview_markdown_content_width(inner_width);
+            if app.preview_markdown_width != Some(target) {
+                terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
+                wait_for_preview(&mut app, &mut rx, |app| {
+                    app.preview_markdown_width == Some(target)
+                        && app.preview_markdown_pending_width.is_none()
+                        && app.preview_markdown_doc.is_some()
+                        && app.preview_loading.is_none()
+                })
+                .await?;
+            }
+            assert!(app.preview_lines.len() <= inner_height as usize);
+            assert_eq!(
+                app.preview_text_content_width(inner_width, inner_height),
+                target
+            );
+            let highlighted = app.service_stats_for_test().highlighted;
+            for _ in 0..4 {
+                terminal.draw(|f| preview.draw(f, f.area(), &mut app))?;
+            }
+            assert_eq!(app.preview_markdown_width, Some(target));
+            assert_eq!(app.preview_markdown_pending_width, None);
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            assert_eq!(app.service_stats_for_test().highlighted, highlighted);
+            assert!(rx.try_recv().is_err());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_markdown_state_resets_on_toggle_and_file_switch() -> Result<()> {
+        use crate::core::config::MarkdownPreviewMode;
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::{Component, Message};
+        use crate::tui::events::PreviewData;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file1 = dir.path().join("one.md");
+        let file2 = dir.path().join("two.md");
+        std::fs::write(&file1, "# One\n\nBody\n")?;
+        std::fs::write(&file2, "# Two\n\nOther body\n")?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.preview_area = Rect::new(0, 0, 60, 20);
+        app.refresh().await?;
+        select_path(&mut app, &file1);
+        app.apply_preview_data(file1.clone(), PreviewData::Text("# One\n\nBody\n".into()));
+        assert!(app.preview_markdown_doc.is_some());
+        assert!(app.preview_markdown_width.is_some());
+        assert!(app.open_markdown_outline());
+        app.preview_markdown_pending_width = Some(99);
+        let mut preview = PreviewComponent::new();
+        let v_key = Event::Key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE));
+        assert!(matches!(
+            preview.handle_event(&v_key, &mut app).await?,
+            Message::Consume
+        ));
+        assert_eq!(app.preview_markdown_mode, MarkdownPreviewMode::Raw);
+        assert!(app.preview_markdown_doc.is_none());
+        assert_eq!(app.preview_markdown_width, None);
+        assert_eq!(app.preview_markdown_pending_width, None);
+        assert!(!app.show_markdown_outline);
+
+        assert!(matches!(
+            preview.handle_event(&v_key, &mut app).await?,
+            Message::Consume
+        ));
+        assert_eq!(app.preview_markdown_mode, MarkdownPreviewMode::Rendered);
+        assert!(app.preview_markdown_doc.is_some());
+        assert!(app.preview_markdown_width.is_some());
+        assert_eq!(app.preview_markdown_pending_width, None);
+        assert!(!app.show_markdown_outline);
+
+        assert!(app.open_markdown_outline());
+        app.preview_markdown_pending_width = Some(77);
+        select_path(&mut app, &file2);
+        app.apply_preview_data(
+            file2.clone(),
+            PreviewData::Text("# Two\n\nOther body\n".into()),
+        );
+        assert!(app.preview_is_markdown);
+        let doc = app.preview_markdown_doc.as_ref().expect("rendered doc");
+        assert_eq!(doc.headings[0].title, "Two");
+        assert!(app.preview_markdown_width.is_some());
+        assert_eq!(app.preview_markdown_pending_width, None);
+        assert!(!app.show_markdown_outline);
+        assert!(preview_lines_text(&app).contains("Other body"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_markdown_heading_jump_clamps_below_max_scroll() -> Result<()> {
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::{Component, Message};
+        use crate::tui::events::PreviewData;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file = dir.path().join("clamped.md");
+        let mut content = String::from("# One\n\n");
+        for i in 0..8 {
+            content.push_str(&format!("Paragraph {i}.\n\n"));
+        }
+        content.push_str("## Two\n\n");
+        for i in 8..16 {
+            content.push_str(&format!("Paragraph {i}.\n\n"));
+        }
+        content.push_str("### Three\n");
+        std::fs::write(&file, &content)?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.preview_area = Rect::new(0, 0, 40, 6);
+        app.refresh().await?;
+        select_path(&mut app, &file);
+        app.apply_preview_data(file.clone(), PreviewData::Text(content));
+        let headings: Vec<usize> = app
+            .preview_markdown_doc
+            .as_ref()
+            .unwrap()
+            .headings
+            .iter()
+            .map(|heading| heading.line_index)
+            .collect();
+        assert_eq!(headings.len(), 3);
+        let max_scroll = app.preview_text_max_scroll(38, 4);
+        assert!(
+            (max_scroll as usize) < headings[2],
+            "headings {:?} max_scroll {}",
+            headings,
+            max_scroll
+        );
+        assert!(
+            headings[1] <= max_scroll as usize,
+            "headings {:?} max_scroll {}",
+            headings,
+            max_scroll
+        );
+        let mut preview = PreviewComponent::new();
+        let key = |ch: char| Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        app.preview_scroll = 0;
+        assert!(matches!(
+            preview.handle_event(&key(']'), &mut app).await?,
+            Message::Consume
+        ));
+        assert_eq!(app.preview_scroll as usize, headings[1]);
+        assert!(matches!(
+            preview.handle_event(&key(']'), &mut app).await?,
+            Message::Consume
+        ));
+        assert_eq!(app.preview_scroll, max_scroll);
+        assert!((app.preview_scroll as usize) < headings[2]);
+        assert!(matches!(
+            preview.handle_event(&key(']'), &mut app).await?,
+            Message::Consume
+        ));
+        assert_eq!(app.preview_scroll, max_scroll);
+        assert!(!app.jump_markdown_heading(true));
+        assert!(matches!(
+            preview.handle_event(&key('['), &mut app).await?,
+            Message::Consume
+        ));
+        assert_eq!(app.preview_scroll as usize, headings[1]);
+        assert!(matches!(
+            preview.handle_event(&key('['), &mut app).await?,
+            Message::Consume
+        ));
+        assert_eq!(app.preview_scroll as usize, headings[0]);
+        assert_eq!(app.preview_scroll, 0);
+
+        // Single heading located beyond max_scroll.
+        let mut only_content = String::new();
+        for i in 0..12 {
+            only_content.push_str(&format!("Paragraph {i}.\n\n"));
+        }
+        only_content.push_str("## Only\n");
+        app.preview_area = Rect::new(0, 0, 40, 4);
+        app.apply_preview_data(file.clone(), PreviewData::Text(only_content));
+        let only_heading = app.preview_markdown_doc.as_ref().unwrap().headings[0].line_index;
+        let max_scroll = app.preview_text_max_scroll(38, 2);
+        assert!(max_scroll > 0);
+        assert!(
+            (max_scroll as usize) < only_heading,
+            "heading {} max_scroll {}",
+            only_heading,
+            max_scroll
+        );
+        app.preview_scroll = 0;
+        assert!(matches!(
+            preview.handle_event(&key(']'), &mut app).await?,
+            Message::Consume
+        ));
+        assert_eq!(app.preview_scroll, max_scroll);
+        assert!(!app.jump_markdown_heading(true));
+        assert_eq!(app.preview_scroll, max_scroll);
+        assert!(!app.jump_markdown_heading(false));
+        assert_eq!(app.preview_scroll, max_scroll);
+        assert!(matches!(
+            preview.handle_event(&key(']'), &mut app).await?,
+            Message::Consume
+        ));
+        assert_eq!(app.preview_scroll, max_scroll);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_markdown_outline_narrow_reverse_scroll_click_and_overlay() -> Result<()> {
+        use crate::tui::components::markdown_outline::MarkdownOutlineComponent;
+        use crate::tui::components::preview::PreviewComponent;
+        use crate::tui::components::{Component, Message};
+        use crate::tui::events::PreviewData;
+        use ratatui::backend::TestBackend;
+
+        let dir = tempdir()?;
+        let db_dir = tempdir()?;
+        let file = dir.path().join("outline.md");
+        let content = long_markdown_document();
+        std::fs::write(&file, &content)?;
+        let mut app = App::new(
+            dir.path().to_path_buf(),
+            db_dir.path().join("test.db"),
+            None,
+            false,
+        )
+        .await?;
+        app.picker = Some(ratatui_image::picker::Picker::halfblocks());
+        app.refresh().await?;
+        select_path(&mut app, &file);
+        app.preview_area = Rect::new(0, 0, 60, 12);
+        app.apply_preview_data(file.clone(), PreviewData::Text(content));
+        let headings: Vec<usize> = app
+            .preview_markdown_doc
+            .as_ref()
+            .unwrap()
+            .headings
+            .iter()
+            .map(|heading| heading.line_index)
+            .collect();
+        let mut preview = PreviewComponent::new();
+        let mut outline = MarkdownOutlineComponent::new();
+        let key = |code: KeyCode| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+
+        // Marquee animates before the modal opens and pauses while it is open.
+        app.config.ui.marquee_enabled = true;
+        let now = std::time::Instant::now();
+        let marquee_cfg = app.marquee_config();
+        app.status_dir_marquee
+            .sync(now, &marquee_cfg, "dir", 100, 10);
+        assert!(app.marquee_animation_active());
+        assert!(app.next_marquee_delay(now).is_some());
+        assert!(matches!(
+            preview
+                .handle_event(&key(KeyCode::Char('o')), &mut app)
+                .await?,
+            Message::Consume
+        ));
+        assert!(app.show_markdown_outline);
+        assert!(app.modal_overlay_open());
+        assert!(app.modal_overlay_hides_image_preview());
+        assert!(!app.marquee_animation_active());
+        assert!(app.next_marquee_delay(now).is_none());
+        outline
+            .handle_event(&key(KeyCode::Char('q')), &mut app)
+            .await?;
+        assert!(!app.show_markdown_outline);
+        assert!(app.marquee_animation_active());
+
+        // reverse_scroll applies to wheel and keyboard selection movement.
+        assert!(app.open_markdown_outline());
+        app.markdown_outline_selected = 1;
+        app.config.reverse_scroll = true;
+        let wheel = |kind| {
+            Event::Mouse(MouseEvent {
+                kind,
+                column: 1,
+                row: 1,
+                modifiers: KeyModifiers::empty(),
+            })
+        };
+        outline
+            .handle_event(&wheel(MouseEventKind::ScrollDown), &mut app)
+            .await?;
+        assert_eq!(app.markdown_outline_selected, 0);
+        outline
+            .handle_event(&wheel(MouseEventKind::ScrollUp), &mut app)
+            .await?;
+        assert_eq!(app.markdown_outline_selected, 1);
+        outline.handle_event(&key(KeyCode::Up), &mut app).await?;
+        assert_eq!(app.markdown_outline_selected, 2);
+        outline.handle_event(&key(KeyCode::Down), &mut app).await?;
+        assert_eq!(app.markdown_outline_selected, 1);
+        app.config.reverse_scroll = false;
+
+        // Row click selects; double click jumps and closes.
+        app.markdown_outline_selected = 0;
+        app.preview_scroll = 0;
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(80, 24))?;
+        terminal.draw(|f| outline.draw(f, f.area(), &mut app))?;
+        let area = outline.last_area().expect("outline area");
+        let window = outline.last_window().expect("window");
+        let target_index = 2usize;
+        let row_y = area
+            .y
+            .saturating_add(1)
+            .saturating_add((target_index - window.offset) as u16);
+        outline
+            .handle_event(&Event::Mouse(mouse_left_down(area.x + 1, row_y)), &mut app)
+            .await?;
+        assert_eq!(app.markdown_outline_selected, target_index);
+        assert!(app.show_markdown_outline);
+        assert_eq!(app.preview_scroll, 0);
+        outline
+            .handle_event(&Event::Mouse(mouse_left_down(area.x + 1, row_y)), &mut app)
+            .await?;
+        assert!(!app.show_markdown_outline);
+        assert_eq!(app.preview_scroll as usize, headings[target_index]);
+
+        // Narrow terminal draws never panic and update geometry.
+        assert!(app.open_markdown_outline());
+        for (width, height) in [(20u16, 8u16), (10, 4), (6, 3), (4, 2), (2, 2), (1, 1)] {
+            let mut terminal = ratatui::Terminal::new(TestBackend::new(width, height))?;
+            terminal.draw(|f| outline.draw(f, f.area(), &mut app))?;
+            assert!(outline.last_area().is_some());
+            assert!(outline.last_window().is_some());
+        }
+        app.show_markdown_outline = false;
         Ok(())
     }
 }

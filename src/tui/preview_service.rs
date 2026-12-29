@@ -302,8 +302,13 @@ struct EncodeState {
     pending: Option<EncodeRequest>,
 }
 
+struct PendingHighlight {
+    request: HighlightRequest,
+    delay_ms: u64,
+}
+
 struct HighlightState {
-    pending: Option<HighlightRequest>,
+    pending: Option<PendingHighlight>,
 }
 
 struct Inner {
@@ -317,6 +322,8 @@ struct Inner {
     cache: Mutex<ImageCache>,
     picker: RwLock<Arc<Picker>>,
     encode_delay_ms: AtomicU64,
+    markdown_delay_ms: AtomicU64,
+    last_markdown_request: Mutex<Option<(u64, PathBuf, blake3::Hash)>>,
     latest_active_id: AtomicU64,
     stats: PreviewStats,
 }
@@ -342,6 +349,8 @@ impl PreviewService {
             cache: Mutex::new(ImageCache::new()),
             picker: RwLock::new(Arc::new(Picker::halfblocks())),
             encode_delay_ms: AtomicU64::new(20),
+            markdown_delay_ms: AtomicU64::new(20),
+            last_markdown_request: Mutex::new(None),
             latest_active_id: AtomicU64::new(0),
             stats: PreviewStats::default(),
         });
@@ -361,6 +370,13 @@ impl PreviewService {
     pub fn set_encode_delay_ms(&self, delay_ms: u64) {
         self.inner
             .encode_delay_ms
+            .store(delay_ms, Ordering::Relaxed);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_markdown_delay_ms(&self, delay_ms: u64) {
+        self.inner
+            .markdown_delay_ms
             .store(delay_ms, Ordering::Relaxed);
     }
 
@@ -480,16 +496,43 @@ impl PreviewService {
         if req.content.len() > MAX_SYNTAX_HIGHLIGHT_BYTES {
             return;
         }
+        let is_markdown = matches!(req.mode, TextPreviewMode::Markdown { .. });
+        let delay_ms = if is_markdown {
+            let key = (
+                req.request_id,
+                req.path.clone(),
+                blake3::hash(req.content.as_bytes()),
+            );
+            let mut last = self.inner.last_markdown_request.lock().unwrap();
+            let is_resize = last
+                .as_ref()
+                .map(|(request_id, path, hash)| {
+                    *request_id == key.0 && *path == key.1 && *hash == key.2
+                })
+                .unwrap_or(false);
+            *last = Some(key);
+            if is_resize {
+                self.inner.markdown_delay_ms.load(Ordering::Relaxed)
+            } else {
+                0
+            }
+        } else {
+            *self.inner.last_markdown_request.lock().unwrap() = None;
+            0
+        };
         let mut state = self.inner.highlight_state.lock().unwrap();
-        if state
-            .pending
-            .as_ref()
-            .map(|p| p.request_id == req.request_id && p.path == req.path && p.mode == req.mode)
-            == Some(true)
+        if state.pending.as_ref().map(|pending| {
+            pending.request.request_id == req.request_id
+                && pending.request.path == req.path
+                && pending.request.mode == req.mode
+        }) == Some(true)
         {
             return;
         }
-        state.pending = Some(req);
+        state.pending = Some(PendingHighlight {
+            request: req,
+            delay_ms,
+        });
         drop(state);
         self.inner.highlight_notify.notify_one();
     }
@@ -653,11 +696,34 @@ async fn run_highlight_worker(inner: Arc<Inner>) {
     loop {
         let req = loop {
             let notified = inner.highlight_notify.notified();
-            let next = inner.highlight_state.lock().unwrap().pending.take();
-            if let Some(req) = next {
-                break req;
+            let pending_delay = inner
+                .highlight_state
+                .lock()
+                .unwrap()
+                .pending
+                .as_ref()
+                .map(|pending| pending.delay_ms);
+            let Some(delay_ms) = pending_delay else {
+                notified.await;
+                continue;
+            };
+            if delay_ms == 0 {
+                if let Some(pending) = inner.highlight_state.lock().unwrap().pending.take() {
+                    break pending.request;
+                }
+                continue;
             }
-            notified.await;
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(delay_ms);
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
+                    if let Some(pending) = inner.highlight_state.lock().unwrap().pending.take() {
+                        break pending.request;
+                    }
+                }
+                _ = notified => {
+                    // A newer request arrived: restart the coalescing window.
+                }
+            }
         };
         let request_id = req.request_id;
         let path = req.path;
@@ -701,14 +767,7 @@ async fn run_highlight_worker(inner: Arc<Inner>) {
             }
             _ => WorkerHighlightResult::Highlighted(plain_preview_lines(&content)),
         };
-        let superseded = inner
-            .highlight_state
-            .lock()
-            .unwrap()
-            .pending
-            .as_ref()
-            .map(|p| p.request_id != request_id || p.path != path || p.mode != mode)
-            .unwrap_or(false);
+        let superseded = inner.highlight_state.lock().unwrap().pending.is_some();
         if superseded {
             continue;
         }
@@ -1291,6 +1350,74 @@ mod tests {
         assert_eq!(stats.encode_superseded, 0);
     }
 
+    #[tokio::test]
+    async fn test_markdown_worker_keeps_initial_instant_and_coalesces_resizes() {
+        let (tx, mut rx) = mpsc::channel(100);
+        let service = PreviewService::new(tx);
+        service.set_markdown_delay_ms(200);
+        let path = PathBuf::from("note.md");
+        let content = "# Title\n\nBody text for wrapping\n".to_string();
+        service.request_highlight(HighlightRequest {
+            request_id: 5,
+            path: path.clone(),
+            content: content.clone(),
+            mode: TextPreviewMode::Markdown {
+                width: 20,
+                theme_color: Color::Yellow,
+            },
+        });
+        let first = tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .expect("initial markdown render should not be delayed")
+            .expect("channel closed");
+        match first {
+            TuiEvent::Backend(BackendEvent::PreviewMarkdownRendered { width, .. }) => {
+                assert_eq!(width, 20);
+            }
+            _ => panic!("unexpected event"),
+        }
+
+        service.request_highlight(HighlightRequest {
+            request_id: 5,
+            path: path.clone(),
+            content: content.clone(),
+            mode: TextPreviewMode::Markdown {
+                width: 30,
+                theme_color: Color::Yellow,
+            },
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        service.request_highlight(HighlightRequest {
+            request_id: 5,
+            path: path.clone(),
+            content,
+            mode: TextPreviewMode::Markdown {
+                width: 40,
+                theme_color: Color::Yellow,
+            },
+        });
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .expect("resize render timed out")
+            .expect("channel closed");
+        match event {
+            TuiEvent::Backend(BackendEvent::PreviewMarkdownRendered {
+                width, document, ..
+            }) => {
+                assert_eq!(width, 40);
+                assert!(document.prewrapped);
+            }
+            _ => panic!("unexpected event"),
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), rx.recv())
+                .await
+                .is_err(),
+            "coalesced intermediate resize should not emit an extra event"
+        );
+        assert_eq!(service.stats().highlighted, 2);
+    }
+
     #[test]
     fn test_highlight_worker_function_styles_rust() {
         let lines = highlight_with_default_sets(Path::new("main.rs"), "fn main() {}\n");
@@ -1344,7 +1471,7 @@ mod tests {
         {
             let state = service.inner.highlight_state.lock().unwrap();
             let pending = state.pending.as_ref().expect("second request queued");
-            assert_eq!(pending.mode, second_mode);
+            assert_eq!(pending.request.mode, second_mode);
         }
         let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
             .await
@@ -1395,5 +1522,257 @@ mod tests {
             .unwrap()
             .pending
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn test_highlight_inflight_resize_is_superseded_by_newest() {
+        let (tx, mut rx) = mpsc::channel(100);
+        let service = PreviewService::new(tx);
+        service.set_markdown_delay_ms(0);
+        let path = PathBuf::from("big.md");
+        let mut content = String::new();
+        for i in 0..400 {
+            content.push_str(&format!(
+                "Paragraph {i} {} with enough words to spend a little time rendering and wrapping.\n\n",
+                "word ".repeat(40)
+            ));
+        }
+        service.request_highlight(HighlightRequest {
+            request_id: 1,
+            path: path.clone(),
+            content: content.clone(),
+            mode: TextPreviewMode::Markdown {
+                width: 20,
+                theme_color: Color::Yellow,
+            },
+        });
+        let first = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("initial render timed out")
+            .expect("channel closed");
+        match first {
+            TuiEvent::Backend(BackendEvent::PreviewMarkdownRendered { width, .. }) => {
+                assert_eq!(width, 20);
+            }
+            _ => panic!("unexpected event"),
+        }
+
+        service.request_highlight(HighlightRequest {
+            request_id: 1,
+            path: path.clone(),
+            content: content.clone(),
+            mode: TextPreviewMode::Markdown {
+                width: 30,
+                theme_color: Color::Yellow,
+            },
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if service
+                .inner
+                .highlight_state
+                .lock()
+                .unwrap()
+                .pending
+                .is_none()
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "worker did not take the resize request"
+            );
+            tokio::task::yield_now().await;
+        }
+        // Queue a newer resize while the width-30 render is still in flight.
+        service.request_highlight(HighlightRequest {
+            request_id: 1,
+            path: path.clone(),
+            content,
+            mode: TextPreviewMode::Markdown {
+                width: 40,
+                theme_color: Color::Yellow,
+            },
+        });
+        let mut emitted_widths = Vec::new();
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+                .await
+                .expect("newest resize render timed out")
+                .expect("channel closed");
+            if let TuiEvent::Backend(BackendEvent::PreviewMarkdownRendered { width, .. }) = event {
+                emitted_widths.push(width);
+                if width == 40 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(emitted_widths, vec![40]);
+        assert_eq!(service.stats().highlighted, 2);
+        assert!(tokio::time::timeout(Duration::from_millis(80), rx.recv())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_highlight_non_markdown_overrides_pending_markdown_resize() {
+        // Warm the default syntax sets so the non-markdown render is fast.
+        let _ = highlight_with_default_sets(Path::new("warm.txt"), "warm\n");
+        let (tx, mut rx) = mpsc::channel(100);
+        let service = PreviewService::new(tx);
+        service.set_markdown_delay_ms(200);
+        let path = PathBuf::from("note.md");
+        let content = "# Title\n\nBody\n".to_string();
+        service.request_highlight(HighlightRequest {
+            request_id: 7,
+            path: path.clone(),
+            content: content.clone(),
+            mode: TextPreviewMode::Markdown {
+                width: 20,
+                theme_color: Color::Yellow,
+            },
+        });
+        let first = tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .expect("initial markdown render should not be delayed")
+            .expect("channel closed");
+        assert!(matches!(
+            first,
+            TuiEvent::Backend(BackendEvent::PreviewMarkdownRendered { width: 20, .. })
+        ));
+
+        service.request_highlight(HighlightRequest {
+            request_id: 7,
+            path: path.clone(),
+            content: content.clone(),
+            mode: TextPreviewMode::Markdown {
+                width: 30,
+                theme_color: Color::Yellow,
+            },
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        service.request_highlight(HighlightRequest {
+            request_id: 7,
+            path: path.clone(),
+            content,
+            mode: TextPreviewMode::Syntax { syntax: None },
+        });
+        let event = tokio::time::timeout(Duration::from_millis(120), rx.recv())
+            .await
+            .expect("non-markdown render should replace delayed resize")
+            .expect("channel closed");
+        match event {
+            TuiEvent::Backend(BackendEvent::PreviewHighlighted {
+                request_id,
+                path: event_path,
+                ..
+            }) => {
+                assert_eq!(request_id, 7);
+                assert_eq!(event_path, path);
+            }
+            _ => panic!("unexpected event"),
+        }
+        assert_eq!(service.stats().highlighted, 2);
+        assert!(tokio::time::timeout(Duration::from_millis(250), rx.recv())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn test_highlight_initial_file_content_and_mode_switch_not_delayed() {
+        let _ = highlight_with_default_sets(Path::new("warm.txt"), "warm\n");
+        let (tx, mut rx) = mpsc::channel(100);
+        let service = PreviewService::new(tx);
+        service.set_markdown_delay_ms(250);
+        let path_a = PathBuf::from("a.md");
+        let path_b = PathBuf::from("b.md");
+        let content_a = "# A\n\nBody\n".to_string();
+        let content_b = "# B\n\nChanged body\n".to_string();
+        let markdown = |width| TextPreviewMode::Markdown {
+            width,
+            theme_color: Color::Yellow,
+        };
+
+        service.request_highlight(HighlightRequest {
+            request_id: 1,
+            path: path_a.clone(),
+            content: content_a.clone(),
+            mode: markdown(20),
+        });
+        let first = tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .expect("initial render should not be delayed")
+            .expect("channel closed");
+        assert!(matches!(
+            first,
+            TuiEvent::Backend(BackendEvent::PreviewMarkdownRendered { width: 20, .. })
+        ));
+
+        service.request_highlight(HighlightRequest {
+            request_id: 1,
+            path: path_b.clone(),
+            content: content_a,
+            mode: markdown(20),
+        });
+        let new_file = tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .expect("new file render should not be delayed")
+            .expect("channel closed");
+        match new_file {
+            TuiEvent::Backend(BackendEvent::PreviewMarkdownRendered {
+                path: event_path,
+                width,
+                ..
+            }) => {
+                assert_eq!(event_path, path_b);
+                assert_eq!(width, 20);
+            }
+            _ => panic!("unexpected event"),
+        }
+
+        service.request_highlight(HighlightRequest {
+            request_id: 1,
+            path: path_b.clone(),
+            content: content_b.clone(),
+            mode: markdown(20),
+        });
+        let new_content = tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .expect("changed content render should not be delayed")
+            .expect("channel closed");
+        assert!(matches!(
+            new_content,
+            TuiEvent::Backend(BackendEvent::PreviewMarkdownRendered { width: 20, .. })
+        ));
+
+        service.request_highlight(HighlightRequest {
+            request_id: 1,
+            path: path_b.clone(),
+            content: content_b.clone(),
+            mode: TextPreviewMode::Syntax { syntax: None },
+        });
+        let syntax = tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .expect("syntax render should not be delayed")
+            .expect("channel closed");
+        assert!(matches!(
+            syntax,
+            TuiEvent::Backend(BackendEvent::PreviewHighlighted { .. })
+        ));
+
+        service.request_highlight(HighlightRequest {
+            request_id: 1,
+            path: path_b.clone(),
+            content: content_b,
+            mode: markdown(20),
+        });
+        let mode_switch = tokio::time::timeout(Duration::from_millis(100), rx.recv())
+            .await
+            .expect("markdown mode switch render should not be delayed")
+            .expect("channel closed");
+        assert!(matches!(
+            mode_switch,
+            TuiEvent::Backend(BackendEvent::PreviewMarkdownRendered { width: 20, .. })
+        ));
     }
 }
