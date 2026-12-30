@@ -2092,6 +2092,33 @@ mod tests {
             .join("\n")
     }
 
+    fn line_texts(doc: &MarkdownDocument) -> Vec<String> {
+        doc.lines.iter().map(line_text).collect()
+    }
+
+    fn line_containing<'a>(doc: &'a MarkdownDocument, needle: &str) -> &'a Line<'static> {
+        doc.lines
+            .iter()
+            .find(|line| line_text(line).contains(needle))
+            .unwrap_or_else(|| panic!("missing line containing {needle:?}"))
+    }
+
+    fn span_containing<'a>(doc: &'a MarkdownDocument, needle: &str) -> &'a Span<'static> {
+        doc.lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content.contains(needle))
+            .unwrap_or_else(|| panic!("missing span containing {needle:?}"))
+    }
+
+    fn span_exact<'a>(doc: &'a MarkdownDocument, text: &str) -> &'a Span<'static> {
+        doc.lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .find(|span| span.content == text)
+            .unwrap_or_else(|| panic!("missing span {text:?}"))
+    }
+
     fn assert_all_lines_fit(doc: &MarkdownDocument, width: u16) {
         for line in &doc.lines {
             let text = line_text(line);
@@ -2102,6 +2129,20 @@ mod tests {
                 text
             );
         }
+    }
+
+    fn assert_table_aligned(doc: &MarkdownDocument, min_lines: usize, context: &str) {
+        let widths: Vec<usize> = doc
+            .lines
+            .iter()
+            .filter(|line| !line_text(line).trim().is_empty())
+            .map(|line| line_text(line).width())
+            .collect();
+        assert!(widths.len() >= min_lines, "{context}: {widths:?}");
+        assert!(
+            widths.windows(2).all(|pair| pair[0] == pair[1]),
+            "{context} misaligned table widths: {widths:?}"
+        );
     }
 
     fn cell(text: &str) -> Vec<Span<'static>> {
@@ -2115,234 +2156,6 @@ mod tests {
         });
         renderer.render_table(table);
         renderer.finish()
-    }
-
-    #[test]
-    fn test_is_markdown_path_case_insensitive() {
-        assert!(is_markdown_path(Path::new("README.md")));
-        assert!(is_markdown_path(Path::new("notes.MARKDOWN")));
-        assert!(is_markdown_path(Path::new("doc.mdown")));
-        assert!(is_markdown_path(Path::new("guide.Mkd")));
-        assert!(!is_markdown_path(Path::new("main.rs")));
-        assert!(!is_markdown_path(Path::new("md")));
-        assert!(!is_markdown_path(Path::new("file.md.txt")));
-    }
-
-    #[test]
-    fn test_headings_and_slugs() {
-        let doc = render("# Hello, World!\n\n## Hello, World!\n\n### Hello, World!\n");
-        assert_eq!(doc.headings.len(), 3);
-        assert_eq!(doc.headings[0].level, 1);
-        assert_eq!(doc.headings[0].title, "Hello, World!");
-        assert_eq!(doc.headings[0].slug, "hello-world");
-        assert_eq!(doc.headings[1].level, 2);
-        assert_eq!(doc.headings[1].slug, "hello-world-1");
-        assert_eq!(doc.headings[2].level, 3);
-        assert_eq!(doc.headings[2].slug, "hello-world-2");
-
-        let h1_line = &doc.lines[doc.headings[0].line_index];
-        let span = &h1_line.spans[0];
-        assert!(span.style.add_modifier.contains(Modifier::BOLD));
-        assert!(span.style.fg == Some(Color::Yellow));
-        assert!(span.style.add_modifier.contains(Modifier::UNDERLINED));
-        // H1 has an accent rule underneath.
-        assert!(line_text(&doc.lines[doc.headings[0].line_index + 1]).starts_with("────"));
-
-        let h2_line = &doc.lines[doc.headings[1].line_index];
-        assert!(h2_line.spans[0].style.add_modifier.contains(Modifier::BOLD));
-        assert_eq!(h2_line.spans[0].style.fg, Some(Color::Cyan));
-    }
-
-    #[test]
-    fn test_nested_emphasis_and_inline_code() {
-        let doc = render("***bold italic*** and `code` ~~gone~~");
-        let spans: Vec<&Span<'static>> = doc.lines[0].spans.iter().collect();
-        let bold_italic = spans
-            .iter()
-            .find(|span| span.content.contains("bold italic"))
-            .expect("bold italic span");
-        assert!(bold_italic
-            .style
-            .add_modifier
-            .contains(Modifier::BOLD | Modifier::ITALIC));
-        let code = spans
-            .iter()
-            .find(|span| span.content == "code")
-            .expect("inline code span");
-        assert_eq!(code.style.bg, Some(Color::Rgb(45, 45, 55)));
-        assert_ne!(code.style.fg, Some(Color::Yellow));
-        let strike = spans
-            .iter()
-            .find(|span| span.content == "gone")
-            .expect("strike span");
-        assert!(strike.style.add_modifier.contains(Modifier::CROSSED_OUT));
-    }
-
-    #[test]
-    fn test_fenced_code_block_uses_syntax_highlighting() {
-        let doc = render("```rust\nfn main() { let x = 1; }\n```\n");
-        let text = all_text(&doc);
-        assert!(text.contains("rust"));
-        assert!(text.contains("fn main()"));
-        let code_line = doc
-            .lines
-            .iter()
-            .find(|line| line_text(line).contains("fn main()"))
-            .expect("code line");
-        assert!(code_line.spans[0].content.starts_with("│ "));
-        assert!(code_line
-            .spans
-            .iter()
-            .skip(1)
-            .any(|span| span.style.fg.is_some()));
-    }
-
-    #[test]
-    fn test_nested_lists_and_task_lists() {
-        let doc = render("- one\n  - nested\n- [x] done\n- [ ] todo\n");
-        let text = all_text(&doc);
-        assert!(text.contains("• one"));
-        assert!(text.contains("  ◦ nested"));
-        assert!(text.contains("☑ done"));
-        assert!(text.contains("☐ todo"));
-
-        let checked = doc
-            .lines
-            .iter()
-            .flat_map(|line| line.spans.iter())
-            .find(|span| span.content == "☑ ")
-            .expect("checked marker");
-        assert_eq!(checked.style.fg, Some(Color::Green));
-        let unchecked = doc
-            .lines
-            .iter()
-            .flat_map(|line| line.spans.iter())
-            .find(|span| span.content == "☐ ")
-            .expect("unchecked marker");
-        assert_eq!(unchecked.style.fg, Some(Color::Gray));
-
-        let ordered = render("1. first\n2. second\n");
-        let text = all_text(&ordered);
-        assert!(text.contains(" 1. first"));
-        assert!(text.contains(" 2. second"));
-    }
-
-    #[test]
-    fn test_blockquotes_nested_and_horizontal_rule() {
-        let doc = render("> outer\n>\n> > inner\n\n---\n");
-        let text = all_text(&doc);
-        assert!(text.contains("│ outer"));
-        assert!(text.contains("│ │ inner"));
-        let rule_line = doc
-            .lines
-            .iter()
-            .find(|line| {
-                let text = line_text(line);
-                !text.is_empty() && text.chars().all(|ch| ch == '─')
-            })
-            .expect("rule line");
-        assert_eq!(line_text(rule_line).chars().count(), 40);
-    }
-
-    #[test]
-    fn test_links_and_images_metadata() {
-        let doc = render_width(
-            "[Rust](https://rust-lang.org) and [same](same) and ![Logo](logo.png) ![x]()\n",
-            120,
-        );
-        assert_eq!(doc.links.len(), 2);
-        let rust = &doc.links[0];
-        assert_eq!(rust.label, "Rust");
-        assert_eq!(rust.target, "https://rust-lang.org");
-        assert_eq!(rust.line_index, 0);
-        assert_eq!(rust.col_start, 0);
-        assert_eq!(rust.col_end, 4);
-        let same = &doc.links[1];
-        assert_eq!(same.target, "same");
-        let text = line_text(&doc.lines[0]);
-        assert!(text.contains("Rust (https://rust-lang.org)"));
-        assert!(text.contains("same"));
-        assert!(!text.contains("same (same)"));
-
-        assert_eq!(doc.images.len(), 2);
-        assert_eq!(doc.images[0].alt, "Logo");
-        assert_eq!(doc.images[0].target, "logo.png");
-        assert_eq!(doc.images[0].line_index, 0);
-        assert!(text.contains("[Image: Logo]"));
-        assert_eq!(doc.images[1].alt, "x");
-    }
-
-    #[test]
-    fn test_image_with_empty_alt_uses_target() {
-        let doc = render("![](path/to/image.png)\n");
-        assert_eq!(doc.images.len(), 1);
-        assert_eq!(doc.images[0].alt, "");
-        assert_eq!(doc.images[0].target, "path/to/image.png");
-        assert!(all_text(&doc).contains("[Image: path/to/image.png]"));
-    }
-
-    #[test]
-    fn test_control_characters_are_sanitized_and_tabs_expanded() {
-        let doc = render("a\tb\x1b[31mred\x07\u{0008}end\n\n```\ncode\t\x1b[2J\n```\n");
-        let text = all_text(&doc);
-        assert!(text.contains("a    b[31mredend"));
-        assert!(!text.contains('\x1b'));
-        assert!(!text.contains('\x07'));
-        assert!(!text.contains('\u{0008}'));
-        assert!(text.contains("code    [2J"));
-    }
-
-    #[test]
-    fn test_table_box_drawing() {
-        let doc = render("| Name | Value |\n| --- | --- |\n| a | 1 |\n| 長い名前 | 2 |\n");
-        let text = all_text(&doc);
-        assert!(text.contains("Name"));
-        for ch in ['┌', '─', '┬', '┐', '├', '┼', '┤', '└', '┴', '┘', '│'] {
-            assert!(text.contains(ch), "missing {} in {}", ch, text);
-        }
-        assert!(text.contains("長い名前"));
-        let header_line = doc
-            .lines
-            .iter()
-            .find(|line| line_text(line).contains("Name"))
-            .unwrap();
-        assert!(header_line
-            .spans
-            .iter()
-            .any(|span| span.style.add_modifier.contains(Modifier::BOLD)));
-    }
-
-    #[test]
-    fn test_cjk_and_empty_and_malformed_input() {
-        let doc = render("# 日本語 見出し\n\n本文です。**強調**と`コード`。\n");
-        assert_eq!(doc.headings[0].title, "日本語 見出し");
-        assert_eq!(doc.headings[0].slug, "日本語-見出し");
-        assert!(all_text(&doc).contains("本文です。強調とコード。"));
-
-        let empty = render("");
-        assert!(empty.lines.is_empty());
-        assert!(empty.headings.is_empty());
-
-        let malformed = render("```rust\nfn broken( {\n\n[unclosed](\n> > > \n");
-        let _ = all_text(&malformed);
-    }
-
-    #[test]
-    fn test_yaml_metadata_block_is_rendered_as_frontmatter() {
-        let doc = render("---\ntitle: Secret\n---\n\n# Visible\n");
-        let text = all_text(&doc);
-        assert!(text.contains("Frontmatter"), "{}", text);
-        assert!(text.contains("title: Secret"), "{}", text);
-        assert!(text.contains('┌'), "{}", text);
-        assert!(text.contains('│'), "{}", text);
-        assert!(text.contains("Visible"));
-        assert_eq!(doc.headings[0].title, "Visible");
-        assert!(doc.headings[0].line_index > 0);
-        assert!(doc
-            .lines
-            .iter()
-            .flat_map(|line| line.spans.iter())
-            .any(|span| span.style.add_modifier.contains(Modifier::DIM)));
     }
 
     fn assert_clean_text(text: &str) {
@@ -2376,9 +2189,59 @@ mod tests {
     }
 
     #[test]
-    fn test_no_spurious_blank_lines_and_empty_heading() {
+    fn test_markdown_path_extension_matching() {
+        assert!(is_markdown_path(Path::new("README.md")));
+        assert!(is_markdown_path(Path::new("notes.MARKDOWN")));
+        assert!(is_markdown_path(Path::new("doc.mdown")));
+        assert!(is_markdown_path(Path::new("guide.Mkd")));
+        assert!(!is_markdown_path(Path::new("main.rs")));
+        assert!(!is_markdown_path(Path::new("md")));
+        assert!(!is_markdown_path(Path::new("file.md.txt")));
+    }
+
+    #[test]
+    fn test_headings_slugs_unicode_duplicates_and_styles() {
+        let doc = render("# Hello, World!\n\n## Hello, World!\n\n### Hello, World!\n");
+        assert_eq!(doc.headings.len(), 3);
+        assert_eq!(doc.headings[0].level, 1);
+        assert_eq!(doc.headings[0].title, "Hello, World!");
+        assert_eq!(doc.headings[0].slug, "hello-world");
+        assert_eq!(doc.headings[1].level, 2);
+        assert_eq!(doc.headings[1].slug, "hello-world-1");
+        assert_eq!(doc.headings[2].level, 3);
+        assert_eq!(doc.headings[2].slug, "hello-world-2");
+
+        let h1_line = &doc.lines[doc.headings[0].line_index];
+        let span = &h1_line.spans[0];
+        assert!(span.style.add_modifier.contains(Modifier::BOLD));
+        assert!(span.style.fg == Some(Color::Yellow));
+        assert!(span.style.add_modifier.contains(Modifier::UNDERLINED));
+        // H1 has an accent rule underneath.
+        assert!(line_text(&doc.lines[doc.headings[0].line_index + 1]).starts_with("────"));
+
+        let h2_line = &doc.lines[doc.headings[1].line_index];
+        assert!(h2_line.spans[0].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(h2_line.spans[0].style.fg, Some(Color::Cyan));
+
+        let doc = render("# 日本語\n\n# 日本語\n\n# foo\n\n# foo-1\n\n# foo\n");
+        let slugs: Vec<&str> = doc.headings.iter().map(|h| h.slug.as_str()).collect();
+        assert_eq!(slugs, vec!["日本語", "日本語-1", "foo", "foo-1", "foo-2"]);
+
+        let doc = render("# Hello, World!  Again\n\n# A.B/C_D-E\n\n# İstanbul\n");
+        assert_eq!(doc.headings[0].slug, "hello-world--again");
+        assert_eq!(doc.headings[1].slug, "abc_d-e");
+        assert_eq!(doc.headings[2].slug, "istanbul");
+
+        let cjk = render("# 日本語 見出し\n\n本文です。**強調**と`コード`。\n");
+        assert_eq!(cjk.headings[0].title, "日本語 見出し");
+        assert_eq!(cjk.headings[0].slug, "日本語-見出し");
+        assert!(all_text(&cjk).contains("本文です。強調とコード。"));
+    }
+
+    #[test]
+    fn test_no_spurious_blank_lines_empty_heading_and_empty_or_malformed_input() {
         let doc = render("# H1\n\nPara\n\n```rust\nfn x(){}\n```\n\n---\n");
-        let texts: Vec<String> = doc.lines.iter().map(line_text).collect();
+        let texts = line_texts(&doc);
         assert_eq!(texts[0], "H1");
         assert_eq!(doc.headings[0].line_index, 0);
         assert!(texts[1].starts_with("────"));
@@ -2412,10 +2275,193 @@ mod tests {
         assert!(idx + 1 < empty_heading.lines.len());
         assert!(line_text(&empty_heading.lines[idx]).trim().is_empty());
         assert!(line_text(&empty_heading.lines[idx + 1]).starts_with("────"));
+
+        let empty = render("");
+        assert!(empty.lines.is_empty());
+        assert!(empty.headings.is_empty());
+
+        let malformed = render("```rust\nfn broken( {\n\n[unclosed](\n> > > \n");
+        let _ = all_text(&malformed);
     }
 
     #[test]
-    fn test_code_blocks_in_blockquotes_and_lists() {
+    fn test_emphasis_inline_code_links_images_and_alt_extraction() {
+        let doc = render("***bold italic*** and `code` ~~gone~~");
+        let bold_italic = span_containing(&doc, "bold italic");
+        assert!(bold_italic
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD | Modifier::ITALIC));
+        let code = span_exact(&doc, "code");
+        assert_eq!(code.style.bg, Some(Color::Rgb(45, 45, 55)));
+        assert_ne!(code.style.fg, Some(Color::Yellow));
+        let strike = span_exact(&doc, "gone");
+        assert!(strike.style.add_modifier.contains(Modifier::CROSSED_OUT));
+
+        let doc = render_width(
+            "[Rust](https://rust-lang.org) and [same](same) and ![Logo](logo.png) ![x]()\n",
+            120,
+        );
+        assert_eq!(doc.links.len(), 2);
+        let rust = &doc.links[0];
+        assert_eq!(rust.label, "Rust");
+        assert_eq!(rust.target, "https://rust-lang.org");
+        assert_eq!(rust.line_index, 0);
+        assert_eq!(rust.col_start, 0);
+        assert_eq!(rust.col_end, 4);
+        let same = &doc.links[1];
+        assert_eq!(same.target, "same");
+        let text = line_text(&doc.lines[0]);
+        assert!(text.contains("Rust (https://rust-lang.org)"));
+        assert!(text.contains("same"));
+        assert!(!text.contains("same (same)"));
+
+        assert_eq!(doc.images.len(), 2);
+        assert_eq!(doc.images[0].alt, "Logo");
+        assert_eq!(doc.images[0].target, "logo.png");
+        assert_eq!(doc.images[0].line_index, 0);
+        assert!(text.contains("[Image: Logo]"));
+        assert_eq!(doc.images[1].alt, "x");
+
+        let empty_alt = render("![](path/to/image.png)\n");
+        assert_eq!(empty_alt.images.len(), 1);
+        assert_eq!(empty_alt.images[0].alt, "");
+        assert_eq!(empty_alt.images[0].target, "path/to/image.png");
+        assert!(all_text(&empty_alt).contains("[Image: path/to/image.png]"));
+
+        let doc = render("[日本語](url)\n");
+        let link = &doc.links[0];
+        assert_eq!(link.col_start, 0);
+        assert_eq!(link.col_end, 6);
+        assert_eq!(link.label, "日本語");
+        assert_eq!(link.target, "url");
+
+        let doc = render("日本語 [**bold** `code`](https://x) tail\n");
+        let link = &doc.links[0];
+        assert_eq!(link.col_start, 7);
+        assert_eq!(link.col_end, 16);
+        assert_eq!(link.label, "bold code");
+        assert_eq!(link.target, "https://x");
+        assert_eq!(
+            line_text(&doc.lines[0]),
+            "日本語 bold code (https://x) tail"
+        );
+
+        let doc = render("[a](u) x [bb](v)\n");
+        assert_eq!(doc.links.len(), 2);
+        assert_eq!((doc.links[0].col_start, doc.links[0].col_end), (0, 1));
+        assert_eq!((doc.links[1].col_start, doc.links[1].col_end), (8, 10));
+
+        let doc = render("[foo  \nbar](u)\n");
+        let link = &doc.links[0];
+        assert_eq!(link.label, "foo bar");
+        assert_eq!(link.line_index, 0);
+        assert_eq!(link.col_start, 0);
+        assert_eq!(link.col_end, 7);
+        assert_eq!(line_text(&doc.lines[0]), "foo bar (u)");
+
+        let doc = render("[![alt](img)](url)\n");
+        assert_eq!(doc.images.len(), 1);
+        assert_eq!(doc.links.len(), 1);
+        assert_eq!(doc.links[0].label, "[Image: alt]");
+        assert_eq!(line_text(&doc.lines[0]), "[Image: alt] (url)");
+
+        let doc = render("![alt *em* `code`](img) tail\n");
+        assert_eq!(doc.images.len(), 1);
+        assert_eq!(doc.images[0].alt, "alt em code");
+        let text = all_text(&doc);
+        assert_eq!(text.matches("[Image:").count(), 1);
+        assert_eq!(text.matches("alt").count(), 1);
+        assert_eq!(text.matches("em").count(), 1);
+        assert_eq!(text.matches("code").count(), 1);
+        assert!(text.contains("[Image: alt em code] tail"));
+
+        let soft = render("![line one\nline two](img) tail\n");
+        assert_eq!(soft.images[0].alt, "line one line two");
+        assert_eq!(all_text(&soft).matches("line one").count(), 1);
+
+        let hard = render("![hard  \nbreak](img) tail\n");
+        assert_eq!(hard.images[0].alt, "hard break");
+        assert_eq!(all_text(&hard).matches("[Image: hard break]").count(), 1);
+
+        let nested = render("![**bold** `code`](img) tail\n");
+        assert_eq!(nested.images[0].alt, "bold code");
+        let text = all_text(&nested);
+        assert_eq!(text.matches("bold").count(), 1);
+        assert_eq!(text.matches("code").count(), 1);
+    }
+
+    #[test]
+    fn test_post_wrap_heading_link_and_image_line_indices() {
+        let content = concat!(
+            "alpha beta gamma delta epsilon [link](u)\n\n",
+            "# Top\n\n",
+            "alpha beta gamma delta epsilon ![pic](p)\n\n",
+            "## After Wrap\n",
+        );
+        let doc = render_width(content, 20);
+        assert_eq!(doc.headings.len(), 2);
+        assert_eq!(doc.headings[0].title, "Top");
+        assert_eq!(doc.headings[1].title, "After Wrap");
+        assert!(doc.headings[1].line_index > doc.headings[0].line_index);
+        assert!(line_text(&doc.lines[doc.headings[0].line_index]).contains("Top"));
+        assert!(line_text(&doc.lines[doc.headings[1].line_index]).contains("After Wrap"));
+
+        assert_eq!(doc.links.len(), 1);
+        let link = &doc.links[0];
+        assert!(
+            link.line_index > 0,
+            "link should be on wrapped line: {:?}",
+            link
+        );
+        let link_line = &doc.lines[link.line_index];
+        assert!(line_text(link_line).contains("link"));
+        assert_eq!(link.col_start, 14);
+        assert_eq!(link.col_end, 18);
+        assert_eq!(line_text(link_line), "delta epsilon link");
+        assert!((link.col_end as usize) <= line_text(link_line).width());
+        assert_eq!(link.label, "link");
+
+        assert_eq!(doc.images.len(), 1);
+        let image = &doc.images[0];
+        assert!(
+            image.line_index > 0,
+            "image should be on wrapped line: {:?}",
+            image
+        );
+        assert!(line_text(&doc.lines[image.line_index]).contains("[Image: pic]"));
+        assert!(doc.lines[image.line_index].width() <= 20);
+    }
+
+    #[test]
+    fn test_fenced_code_blocks_languages_containers_and_wrapping() {
+        let doc = render("```rust\nfn main() { let x = 1; }\n```\n");
+        let text = all_text(&doc);
+        assert!(text.contains("rust"));
+        assert!(text.contains("fn main()"));
+        let code_line = line_containing(&doc, "fn main()");
+        assert!(code_line.spans[0].content.starts_with("│ "));
+        assert!(code_line
+            .spans
+            .iter()
+            .skip(1)
+            .any(|span| span.style.fg.is_some()));
+
+        let doc = render("```notalang\nhello world\n```\n");
+        let texts = line_texts(&doc);
+        assert_eq!(
+            texts,
+            vec!["│ notalang".to_string(), "│ hello world".to_string()]
+        );
+
+        let doc = render("```\nplain text\n```\n");
+        let texts = line_texts(&doc);
+        assert_eq!(texts, vec!["│ plain text".to_string()]);
+
+        let doc = render("    indented code\n");
+        let texts = line_texts(&doc);
+        assert_eq!(texts, vec!["│ indented code".to_string()]);
+
         let quoted = render("> ```rust\n> fn q() {}\n> ```\n");
         let header = quoted
             .lines
@@ -2462,7 +2508,7 @@ mod tests {
             .any(|span| span.style.fg.is_some()));
 
         let first_block = render("- ```rust\n  fn first() {}\n  ```\n");
-        let first_texts: Vec<String> = first_block.lines.iter().map(line_text).collect();
+        let first_texts = line_texts(&first_block);
         let marker_idx = first_texts
             .iter()
             .position(|text| text.contains('•'))
@@ -2479,10 +2525,63 @@ mod tests {
         );
         assert_eq!(first_texts[header_idx], "  │ rust");
         assert!(first_texts.iter().any(|text| text == "  │ fn first() {}"));
+
+        let content = concat!(
+            "> ```rust\n",
+            "> fn main() { println!(\"日本語のとても長いコード行\"); }\n",
+            "> ```\n",
+        );
+        for width in 1..=10u16 {
+            let doc = render_width(content, width);
+            assert_all_lines_fit(&doc, width);
+            if width >= 5 {
+                for line in &doc.lines {
+                    let text = line_text(line);
+                    assert!(
+                        text.starts_with("│ │ "),
+                        "missing blockquote code prefix at width {}: {:?}",
+                        width,
+                        text
+                    );
+                }
+            }
+        }
+        // Width 5 has a 4-column prefix and only 1 column for content: a
+        // 2-column CJK cluster on a continuation line must become an ellipsis,
+        // not overflow to 6 columns.
+        let doc = render_width("> ```\n> 日本\n> ```\n", 5);
+        assert_all_lines_fit(&doc, 5);
+        assert!(all_text(&doc).contains('…'));
+
+        let listed = "- item\n\n  ```rust\n  fn 日本() {}\n  ```\n";
+        for width in 1..=10u16 {
+            let doc = render_width(listed, width);
+            assert_all_lines_fit(&doc, width);
+        }
+        let plain = "```\n日本語のとても長いコード行です👨‍👩‍👧‍👦e\u{301}\n```\n";
+        for width in 1..=10u16 {
+            let doc = render_width(plain, width);
+            assert_all_lines_fit(&doc, width);
+        }
     }
 
     #[test]
-    fn test_nested_lists_mixed_ordered_and_task_lists() {
+    fn test_nested_mixed_task_lists_hanging_indent_and_deep_nesting() {
+        let doc = render("- one\n  - nested\n- [x] done\n- [ ] todo\n");
+        let text = all_text(&doc);
+        assert!(text.contains("• one"));
+        assert!(text.contains("  ◦ nested"));
+        assert!(text.contains("☑ done"));
+        assert!(text.contains("☐ todo"));
+
+        assert_eq!(span_exact(&doc, "☑ ").style.fg, Some(Color::Green));
+        assert_eq!(span_exact(&doc, "☐ ").style.fg, Some(Color::Gray));
+
+        let ordered = render("1. first\n2. second\n");
+        let text = all_text(&ordered);
+        assert!(text.contains(" 1. first"));
+        assert!(text.contains(" 2. second"));
+
         let ordered_in_unordered = render("1. one\n   - nested\n2. two\n");
         let text = all_text(&ordered_in_unordered);
         assert!(text.contains(" 1. one"), "{}", text);
@@ -2505,16 +2604,76 @@ mod tests {
         let text = all_text(&task_nested);
         assert!(text.contains("• ☐ parent"), "{}", text);
         assert!(text.contains("  ◦ ☑ child"), "{}", text);
+
+        let doc = render_width(
+            "- alpha beta gamma delta epsilon zeta eta theta\n  - nested alpha beta gamma delta epsilon zeta\n",
+            24,
+        );
+        let texts = line_texts(&doc);
+        for text in &texts {
+            assert!(text.width() <= 24, "list line overflow: {:?}", text);
+        }
+        assert!(
+            texts.iter().any(|text| text.starts_with("• alpha")),
+            "{:?}",
+            texts
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.starts_with("  ") && !text.starts_with("  ◦")),
+            "missing outer continuation indent: {:?}",
+            texts
+        );
+        assert!(
+            texts.iter().any(|text| text.starts_with("  ◦ nested")),
+            "missing nested marker: {:?}",
+            texts
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.starts_with("    ") && !text.starts_with("  ◦")),
+            "missing nested continuation indent: {:?}",
+            texts
+        );
+
+        let mut content = String::new();
+        for level in 0..20 {
+            content.push_str(&"  ".repeat(level));
+            content.push_str(&format!("- level {level} with some text\n"));
+        }
+        for width in [1u16, 5, 10] {
+            let doc = render_width(&content, width);
+            assert!(!doc.lines.is_empty(), "empty output at width {}", width);
+            assert_all_lines_fit(&doc, width);
+            let compact: String = doc.lines.iter().map(line_text).collect();
+            assert!(compact.contains('•'), "{}", compact);
+        }
     }
 
     #[test]
-    fn test_blockquote_spacing_lists_tables_and_rules() {
+    fn test_blockquotes_rules_spacing_pipe_wrapping_and_prefix_capping() {
+        let doc = render("> outer\n>\n> > inner\n\n---\n");
+        let text = all_text(&doc);
+        assert!(text.contains("│ outer"));
+        assert!(text.contains("│ │ inner"));
+        let rule_line = doc
+            .lines
+            .iter()
+            .find(|line| {
+                let text = line_text(line);
+                !text.is_empty() && text.chars().all(|ch| ch == '─')
+            })
+            .expect("rule line");
+        assert_eq!(line_text(rule_line).chars().count(), 40);
+
         let nested = render("> outer\n> > inner\n");
-        let texts: Vec<String> = nested.lines.iter().map(line_text).collect();
+        let texts = line_texts(&nested);
         assert_eq!(texts, vec!["│ outer".to_string(), "│ │ inner".to_string()]);
 
         let separate = render("> first\n>\n> second\n");
-        let texts: Vec<String> = separate.lines.iter().map(line_text).collect();
+        let texts = line_texts(&separate);
         assert!(texts.iter().any(|text| text == "│ first"));
         assert!(texts.iter().any(|text| text == "│ second"));
         assert!(texts.iter().any(|text| text.trim().is_empty()));
@@ -2529,84 +2688,634 @@ mod tests {
         assert!(text.contains("│  2. two"), "{}", text);
 
         let quoted_table = render("> | A | B |\n> | --- | --- |\n> | 1 | 2 |\n>\n> ---\n");
-        let texts: Vec<String> = quoted_table.lines.iter().map(line_text).collect();
+        let texts = line_texts(&quoted_table);
         let header = texts.iter().find(|text| text.contains('A')).unwrap();
         assert!(header.starts_with("│ "), "{}", header);
         let separator = texts.iter().find(|text| text.contains('┼')).unwrap();
         assert!(separator.starts_with("│ "), "{}", separator);
         let rule = texts.iter().find(|text| text.starts_with("│ ─")).unwrap();
         assert!(rule.starts_with("│ ─"), "{}", rule);
+
+        let para = render_width(
+            "This is a long paragraph with enough words to wrap cleanly across lines.",
+            20,
+        );
+        let para_texts = line_texts(&para);
+        assert!(para_texts.len() > 1, "{:?}", para_texts);
+        for line in &para.lines {
+            assert!(line_text(line).width() <= 20, "{:?}", line_text(line));
+        }
+        assert!(para.prewrapped);
+
+        let quoted = render_width(
+            "> This is a long quoted paragraph that must repeat the quote prefix on wrapped lines.",
+            24,
+        );
+        let quoted_texts = line_texts(&quoted);
+        assert!(quoted_texts.len() > 1, "{:?}", quoted_texts);
+        for text in &quoted_texts {
+            assert!(text.starts_with("│ "), "missing quote prefix: {:?}", text);
+            assert!(text.width() <= 24, "quoted line overflow: {:?}", text);
+        }
+        let first = quoted.lines[0].spans[0].clone();
+        assert_eq!(first.content.as_ref(), "│ ");
+        assert_eq!(first.style.fg, Some(Color::Yellow));
+        let continuation = quoted
+            .lines
+            .iter()
+            .skip(1)
+            .find(|line| !line_text(line).trim().is_empty())
+            .unwrap();
+        assert_eq!(continuation.spans[0].content.as_ref(), "│ ");
+        assert_eq!(continuation.spans[0].style.fg, Some(Color::Yellow));
+
+        for width in 1..=10u16 {
+            let quoted_para = "> > > > > > > > This is a deeply nested blockquote paragraph.\n";
+            let doc = render_width(quoted_para, width);
+            assert_all_lines_fit(&doc, width);
+
+            let quoted_heading = "> > > > > # Heading\n>\n> > > > > ---\n";
+            let doc = render_width(quoted_heading, width);
+            assert_all_lines_fit(&doc, width);
+
+            let quoted_table = "> | A | B |\n> | --- | --- |\n> | 1 | 2 |\n";
+            let doc = render_width(quoted_table, width);
+            assert_all_lines_fit(&doc, width);
+
+            let quoted_list = "> > > > > - alpha beta gamma delta epsilon\n";
+            let doc = render_width(quoted_list, width);
+            assert_all_lines_fit(&doc, width);
+        }
+        // One quote level keeps "│ " whenever width >= 3.
+        for width in 3..=10u16 {
+            let doc = render_width("> alpha beta gamma delta epsilon\n", width);
+            assert_all_lines_fit(&doc, width);
+            for line in &doc.lines {
+                let text = line_text(line);
+                assert!(text.starts_with("│ "), "width {}: {:?}", width, text);
+            }
+        }
+        // Two nested quote levels keep "│ │ " whenever width >= 5.
+        for width in 5..=12u16 {
+            let doc = render_width("> > alpha beta gamma delta epsilon zeta eta theta\n", width);
+            assert_all_lines_fit(&doc, width);
+            for line in &doc.lines {
+                let text = line_text(line);
+                assert!(text.starts_with("│ │ "), "width {}: {:?}", width, text);
+            }
+        }
+
+        let doc = render_width("abc│ def", 6);
+        let texts = line_texts(&doc);
+        assert_eq!(texts, vec!["abc│".to_string(), "def".to_string()]);
+        assert_all_lines_fit(&doc, 6);
+
+        let quoted = render_width("> alpha beta gamma", 10);
+        let quoted_texts = line_texts(&quoted);
+        assert!(quoted_texts.len() > 1, "{:?}", quoted_texts);
+        for text in &quoted_texts {
+            assert!(text.starts_with("│ "), "missing quote prefix: {:?}", text);
+            assert!(text.width() <= 10, "quoted line overflow: {:?}", text);
+        }
+        assert_all_lines_fit(&quoted, 10);
     }
 
     #[test]
-    fn test_link_columns_use_display_width_and_inline_labels() {
-        let doc = render("[日本語](url)\n");
-        let link = &doc.links[0];
-        assert_eq!(link.col_start, 0);
-        assert_eq!(link.col_end, 6);
-        assert_eq!(link.label, "日本語");
-        assert_eq!(link.target, "url");
+    fn test_gfm_table_layout_alignment_styles_and_cjk_widths() {
+        let doc = render("| Name | Value |\n| --- | --- |\n| a | 1 |\n| 長い名前 | 2 |\n");
+        let text = all_text(&doc);
+        assert!(text.contains("Name"));
+        for ch in ['┌', '─', '┬', '┐', '├', '┼', '┤', '└', '┴', '┘', '│'] {
+            assert!(text.contains(ch), "missing {} in {}", ch, text);
+        }
+        assert!(text.contains("長い名前"));
+        let header_line = line_containing(&doc, "Name");
+        assert!(header_line
+            .spans
+            .iter()
+            .any(|span| span.style.add_modifier.contains(Modifier::BOLD)));
+        assert_table_aligned(&doc, 4, "box drawing table");
 
-        let doc = render("日本語 [**bold** `code`](https://x) tail\n");
-        let link = &doc.links[0];
-        assert_eq!(link.col_start, 7);
-        assert_eq!(link.col_end, 16);
-        assert_eq!(link.label, "bold code");
-        assert_eq!(link.target, "https://x");
+        let doc = render("| A |  |\n| --- | --- |\n| 1\x1b[31m |  |\n");
+        let text = all_text(&doc);
+        assert!(!text.contains('\x1b'));
+        assert!(text.contains("1[31m"), "{}", text);
+        assert_table_aligned(&doc, 3, "empty column table");
+
+        let doc = render_width(
+            "| Left | Center | Right |\n| :--- | :---: | ---: |\n| L1 | C1 | R1 |\n| **bold** | `code` | [link](url) |\n| 日本 | 語 | 長い名前 |\n",
+            80,
+        );
+        let text = all_text(&doc);
+        for ch in ['┌', '─', '┬', '┐', '├', '┼', '┤', '└', '┴', '┘', '│'] {
+            assert!(text.contains(ch), "missing {} in {}", ch, text);
+        }
         assert_eq!(
-            line_text(&doc.lines[0]),
-            "日本語 bold code (https://x) tail"
+            line_text(line_containing(&doc, "L1")),
+            "│L1  │  C1  │      R1│"
+        );
+        assert!(span_containing(&doc, "bold")
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
+        assert_eq!(
+            span_containing(&doc, "code").style.bg,
+            Some(Color::Rgb(45, 45, 55))
+        );
+        assert!(span_containing(&doc, "link")
+            .style
+            .add_modifier
+            .contains(Modifier::UNDERLINED));
+
+        for line in &doc.lines {
+            assert!(
+                line_text(line).width() <= 80,
+                "table line overflows: {:?}",
+                line_text(line)
+            );
+        }
+        assert!(text.contains("長い名前"));
+    }
+
+    #[test]
+    fn test_gfm_table_shrinking_wrapping_clusters_and_card_fallback() {
+        let content = concat!(
+            "| Alpha | Japanese | Value |\n",
+            "| --- | --- | --- |\n",
+            "| **supercalifragilistic** | 日本語のとても長いセルです | another-long-value |\n",
+        );
+        let doc = render_width(content, 36);
+        let texts = line_texts(&doc);
+        for text in &texts {
+            assert!(
+                text.width() <= 36,
+                "table line overflows width 36: {:?}",
+                text
+            );
+        }
+        assert!(texts.len() > 6, "expected wrapped rows: {:?}", texts);
+        assert!(texts[0].starts_with('┌'));
+        assert!(texts.last().unwrap().starts_with('└'));
+        // Every top-border column must be at least the minimum width (3).
+        let top_inner: String = texts[0].chars().skip(1).collect();
+        let top_inner = top_inner.trim_end_matches('┐');
+        for segment in top_inner.split('┬') {
+            assert!(
+                segment.chars().count() >= 3,
+                "column narrower than minimum: {:?} in {:?}",
+                segment,
+                texts
+            );
+        }
+        // Wrapped bold cell spans keep their style.
+        let bold_parts: Vec<&Span<'static>> = doc
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .filter(|span| {
+                span.content.contains("super")
+                    || span.content.contains("cali")
+                    || span.content.contains("stic")
+            })
+            .collect();
+        assert!(!bold_parts.is_empty());
+        assert!(bold_parts
+            .iter()
+            .all(|span| span.style.add_modifier.contains(Modifier::BOLD)));
+        let all: String = texts.join("");
+        assert!(all.contains('日'));
+        assert!(all.contains('本'));
+        assert!(all.contains('語'));
+
+        let content = "| Name | Value |\n| --- | --- |\n| alpha | beta |\n| 日本 | 語 |\n";
+        for width in [20u16, 10, 8, 5, 1] {
+            let doc = render_width(content, width);
+            let text = all_text(&doc);
+            assert!(!text.is_empty(), "empty output for width {}", width);
+            for line in &doc.lines {
+                assert!(
+                    line_text(line).width() <= width as usize,
+                    "line overflows width {}: {:?}",
+                    width,
+                    line_text(line)
+                );
+            }
+            if width >= 8 {
+                assert!(text.contains('┌'), "expected card border: {}", text);
+                assert!(text.contains('└'), "expected card border: {}", text);
+            }
+            if width >= 10 {
+                assert!(text.contains("Name"), "{}", text);
+                assert!(text.contains("Value"), "{}", text);
+                assert!(text.contains("alpha"), "{}", text);
+                assert!(text.contains("beta"), "{}", text);
+            }
+        }
+        let narrow = render_width(content, 20);
+        let text = all_text(&narrow);
+        assert!(text.contains("Name"));
+        assert!(text.contains("alpha"));
+        assert!(
+            !text.contains("┬"),
+            "narrow table should use card layout: {}",
+            text
         );
 
-        let doc = render("[a](u) x [bb](v)\n");
-        assert_eq!(doc.links.len(), 2);
-        assert_eq!((doc.links[0].col_start, doc.links[0].col_end), (0, 1));
-        assert_eq!((doc.links[1].col_start, doc.links[1].col_end), (8, 10));
+        let mut table = TableState::new(vec![Alignment::None, Alignment::None]);
+        table.header_rows = 1;
+        let long = "x".repeat(100);
+        table.rows = vec![
+            vec![cell("H"), cell("Value")],
+            vec![cell("ab日"), cell(&long)],
+            vec![cell("ab👨‍👩‍👧"), cell(&long)],
+            vec![cell("ae\u{301}日"), cell(&long)],
+            vec![cell("日本語"), cell(&long)],
+        ];
+        let doc = render_table_direct(24, table);
+        assert_all_lines_fit(&doc, 24);
+        let texts = line_texts(&doc);
+        let widths: Vec<usize> = texts.iter().map(|text| text.width()).collect();
+        assert!(
+            widths.windows(2).all(|pair| pair[0] == pair[1]),
+            "misaligned table: {:?}",
+            texts
+        );
+        assert!(widths.iter().all(|width| *width == 24), "{:?}", widths);
+        let top = &texts[0];
+        let inner = top.trim_start_matches('┌').trim_end_matches('┐');
+        let segments: Vec<usize> = inner.split('┬').map(|segment| segment.width()).collect();
+        assert_eq!(segments, vec![3, 18], "{:?}", top);
+        let joined = texts.join("\n");
+        assert!(joined.contains('日'));
+        assert!(joined.contains("👨‍👩‍👧"), "{}", joined);
+        assert!(joined.contains("e\u{301}"), "{}", joined);
 
-        let doc = render("[foo  \nbar](u)\n");
-        let link = &doc.links[0];
-        assert_eq!(link.label, "foo bar");
-        assert_eq!(link.line_index, 0);
-        assert_eq!(link.col_start, 0);
-        assert_eq!(link.col_end, 7);
-        assert_eq!(line_text(&doc.lines[0]), "foo bar (u)");
+        // The same content through the markdown parser stays aligned at
+        // several widths, including widths just above the card fallback.
+        let parsed = concat!(
+            "| A | B | C |\n",
+            "| --- | --- | --- |\n",
+            "| ab日 | e\u{301}日本語 | 👨‍👩‍👧‍👦 |\n",
+            "| 日本語 | x | y |\n",
+        );
+        for width in [24u16, 25, 30, 36, 40, 80] {
+            let doc = render_width(parsed, width);
+            assert_all_lines_fit(&doc, width);
+            assert_table_aligned(&doc, 5, &format!("parsed cluster table at width {width}"));
+        }
 
-        let doc = render("[![alt](img)](url)\n");
-        assert_eq!(doc.images.len(), 1);
-        assert_eq!(doc.links.len(), 1);
-        assert_eq!(doc.links[0].label, "[Image: alt]");
-        assert_eq!(line_text(&doc.lines[0]), "[Image: alt] (url)");
+        assert_eq!(fit_table_widths(&[10, 10], 20), vec![10, 10]);
+        assert_eq!(fit_table_widths(&[10, 10, 10], 15), vec![5, 5, 5]);
+        assert_eq!(fit_table_widths(&[4, 10], 10), vec![4, 6]);
+        assert_eq!(fit_table_widths(&[4, 4, 4], 10), vec![4, 3, 3]);
+        assert_eq!(fit_table_widths(&[10, 10], 6), vec![3, 3]);
+        for natural in [
+            vec![3usize, 3, 3],
+            vec![4, 10],
+            vec![3, 100],
+            vec![50, 20, 10, 4],
+        ] {
+            let floors: Vec<usize> = natural.iter().map(|w| (*w).min(3)).collect();
+            let floor_sum: usize = floors.iter().sum();
+            let total: usize = natural.iter().sum();
+            for budget in floor_sum..total {
+                let widths = fit_table_widths(&natural, budget);
+                assert_eq!(widths.len(), natural.len());
+                assert_eq!(widths.iter().sum::<usize>(), budget);
+                for (idx, width) in widths.iter().enumerate() {
+                    assert!(*width >= floors[idx], "{:?}", widths);
+                    assert!(*width <= natural[idx], "{:?}", widths);
+                }
+            }
+        }
+
+        let content = format!(
+            "| ID | Japanese | Notes |\n| --- | --- | --- |\n| 1 | 日本語 | {} |\n",
+            "longword".repeat(20)
+        );
+        for width in [24u16, 25, 30, 36, 40, 80] {
+            let doc = render_width(&content, width);
+            assert_all_lines_fit(&doc, width);
+            assert_table_aligned(&doc, 5, &format!("proportional table at width {width}"));
+            let texts = line_texts(&doc);
+            let top = &texts[0];
+            assert!(top.starts_with('┌'), "{}", top);
+            let inner = top.trim_start_matches('┌').trim_end_matches('┐');
+            for segment in inner.split('┬') {
+                assert!(
+                    segment.width() >= 3,
+                    "column narrower than 3 at width {}: {:?}",
+                    width,
+                    top
+                );
+            }
+        }
+
+        let content = concat!(
+            "> | Name | Value |\n",
+            "> | --- | --- |\n",
+            "> | alpha | beta |\n",
+            "> | 日本 | 語 |\n",
+        );
+        for width in 1..=10u16 {
+            let doc = render_width(content, width);
+            assert!(!doc.lines.is_empty(), "empty output at width {}", width);
+            assert_all_lines_fit(&doc, width);
+        }
+        for width in [20u16, 10, 8, 5] {
+            let doc = render_width(content, width);
+            assert_all_lines_fit(&doc, width);
+            let texts = line_texts(&doc);
+            assert!(
+                texts
+                    .iter()
+                    .filter(|text| !text.trim().is_empty())
+                    .all(|text| text.starts_with("│ ")),
+                "missing quote prefix at width {}: {:?}",
+                width,
+                texts
+            );
+        }
+        let narrow = render_width(content, 20);
+        let text = all_text(&narrow);
+        assert!(text.contains("Name"), "{}", text);
+        assert!(text.contains("alpha"), "{}", text);
+        assert!(!text.contains('┬'), "{}", text);
     }
 
     #[test]
-    fn test_image_alt_extraction_does_not_leak_into_text() {
-        let doc = render("![alt *em* `code`](img) tail\n");
-        assert_eq!(doc.images.len(), 1);
-        assert_eq!(doc.images[0].alt, "alt em code");
+    fn test_table_empty_mismatched_rows_and_links_images() {
+        let empty = render_table_direct(40, TableState::new(Vec::new()));
+        assert!(empty.lines.is_empty());
+        let mut zero_cols = TableState::new(Vec::new());
+        zero_cols.rows = vec![Vec::new()];
+        let zero_cols = render_table_direct(40, zero_cols);
+        assert!(zero_cols.lines.is_empty());
+
+        for width in [24u16, 40, 80] {
+            let doc = render_width("| H1 | H2 |\n| --- | --- |\n", width);
+            assert!(
+                !doc.lines.is_empty(),
+                "header-only table missing at {}",
+                width
+            );
+            assert_all_lines_fit(&doc, width);
+            let text = all_text(&doc);
+            assert!(text.contains("H1"), "{}", text);
+            assert!(text.contains("H2"), "{}", text);
+            assert_table_aligned(&doc, 3, &format!("header-only table at width {width}"));
+        }
+
+        for width in [24u16, 40] {
+            let mut table =
+                TableState::new(vec![Alignment::Left, Alignment::Center, Alignment::Right]);
+            table.header_rows = 1;
+            table.rows = vec![
+                vec![cell("H1"), cell("H2")],
+                vec![cell("a"), cell("b"), cell("c")],
+                vec![cell("on")],
+                vec![cell("x"), cell(""), cell("z")],
+            ];
+            let doc = render_table_direct(width, table);
+            assert_all_lines_fit(&doc, width);
+            let texts = line_texts(&doc);
+            assert!(texts.len() >= 5, "{:?}", texts);
+            let widths: Vec<usize> = texts.iter().map(|text| text.width()).collect();
+            assert!(
+                widths.windows(2).all(|pair| pair[0] == pair[1]),
+                "misaligned mismatched table: {:?}",
+                texts
+            );
+            let joined = texts.join("\n");
+            for needle in ["H1", "H2", "a", "b", "c", "on", "x", "z"] {
+                assert!(joined.contains(needle), "missing {} in {}", needle, joined);
+            }
+            if width == 40 {
+                let row = texts
+                    .iter()
+                    .find(|text| text.contains('a') && text.contains('c'))
+                    .expect("aligned row");
+                assert_eq!(row, "│a  │ b │  c│", "{:?}", texts);
+            }
+        }
+
+        // Header row shorter than data rows and empty cells stay aligned.
+        let mut short_header = TableState::new(vec![Alignment::None, Alignment::None]);
+        short_header.header_rows = 1;
+        short_header.rows = vec![
+            vec![cell("H")],
+            vec![cell(""), cell("")],
+            vec![cell("1"), cell("2"), cell("3")],
+        ];
+        let doc = render_table_direct(40, short_header);
+        assert_all_lines_fit(&doc, 40);
+        let texts = line_texts(&doc);
+        let widths: Vec<usize> = texts.iter().map(|text| text.width()).collect();
+        assert!(widths.windows(2).all(|pair| pair[0] == pair[1]));
+        let joined = texts.join("\n");
+        for needle in ["H", "1", "2", "3"] {
+            assert!(joined.contains(needle), "missing {} in {}", needle, joined);
+        }
+
+        let content = concat!(
+            "| Name | Link | Image |\n",
+            "| --- | --- | --- |\n",
+            "| a | [site](https://example.com) | ![pic](p.png) |\n",
+            "| b | ![inner](i.png) | [plain](u) |\n\n",
+            "After [real](https://real.example) and ![realpic](r.png)\n",
+        );
+        for width in [80u16, 30] {
+            let doc = render_width(content, width);
+            assert_all_lines_fit(&doc, width);
+            assert_eq!(doc.links.len(), 1, "width {}", width);
+            assert_eq!(doc.images.len(), 1, "width {}", width);
+            let link = &doc.links[0];
+            assert_eq!(link.label, "real");
+            assert_eq!(link.target, "https://real.example");
+            let image = &doc.images[0];
+            assert_eq!(image.alt, "realpic");
+            assert_eq!(image.target, "r.png");
+            assert!(
+                line_text(&doc.lines[link.line_index]).contains("real"),
+                "link line index {} wrong at width {}: {:?}",
+                link.line_index,
+                width,
+                doc.lines.iter().map(line_text).collect::<Vec<_>>()
+            );
+            assert!(
+                line_text(&doc.lines[image.line_index]).contains("[Image:"),
+                "image line index {} wrong at width {}",
+                image.line_index,
+                width
+            );
+            assert!((link.col_end as usize) <= line_text(&doc.lines[link.line_index]).width());
+
+            let all = all_text(&doc);
+            assert!(all.contains("[Image:"), "{}", all);
+            assert!(all.contains("pic]"), "{}", all);
+            assert!(all.contains("inner]"), "{}", all);
+            assert!(all.contains("site"), "{}", all);
+            assert!(all.contains("plain"), "{}", all);
+            if width >= 80 {
+                assert!(all.contains("[Image: pic]"), "{}", all);
+                assert!(all.contains("[Image: inner]"), "{}", all);
+            }
+            assert!(
+                !all.contains("(https://example.com)"),
+                "table link suffix should not be rendered: {}",
+                all
+            );
+            assert!(all.contains("(https://real.example)"), "{}", all);
+            let site = span_containing(&doc, "site");
+            assert!(site.style.add_modifier.contains(Modifier::UNDERLINED));
+            assert_eq!(site.style.fg, Some(Color::Cyan));
+            let pic = span_containing(&doc, "[Image:");
+            assert_eq!(pic.style.fg, Some(Color::Magenta));
+            assert!(pic.style.add_modifier.contains(Modifier::ITALIC));
+        }
+    }
+
+    #[test]
+    fn test_yaml_frontmatter_variants_widths_prefixes_and_indices() {
+        let doc = render("---\ntitle: Secret\n---\n\n# Visible\n");
         let text = all_text(&doc);
-        assert_eq!(text.matches("[Image:").count(), 1);
-        assert_eq!(text.matches("alt").count(), 1);
-        assert_eq!(text.matches("em").count(), 1);
-        assert_eq!(text.matches("code").count(), 1);
-        assert!(text.contains("[Image: alt em code] tail"));
+        assert!(text.contains("Frontmatter"), "{}", text);
+        assert!(text.contains("title: Secret"), "{}", text);
+        assert!(text.contains('┌'), "{}", text);
+        assert!(text.contains('│'), "{}", text);
+        assert!(text.contains("Visible"));
+        assert_eq!(doc.headings[0].title, "Visible");
+        assert!(doc.headings[0].line_index > 0);
+        assert!(doc
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .any(|span| span.style.add_modifier.contains(Modifier::DIM)));
 
-        let soft = render("![line one\nline two](img) tail\n");
-        assert_eq!(soft.images[0].alt, "line one line two");
-        assert_eq!(all_text(&soft).matches("line one").count(), 1);
+        for width in [1u16, 8, 15, 40] {
+            let doc = render_width("---\ntitle: Secret\nauthor: Someone\n---\n\nBody\n", width);
+            let text = all_text(&doc);
+            assert!(!text.is_empty());
+            if width >= 4 {
+                assert!(text.contains("Body"), "{}", text);
+            } else {
+                assert!(text.contains('B'), "{}", text);
+            }
+            for line in &doc.lines {
+                assert!(
+                    line_text(line).width() <= width as usize,
+                    "{:?}",
+                    line_text(line)
+                );
+            }
+        }
 
-        let hard = render("![hard  \nbreak](img) tail\n");
-        assert_eq!(hard.images[0].alt, "hard break");
-        assert_eq!(all_text(&hard).matches("[Image: hard break]").count(), 1);
+        for width in 1..=12u16 {
+            let mut renderer = MarkdownRenderer::new(MarkdownRenderOptions {
+                width,
+                theme_color: Color::Yellow,
+            });
+            renderer.blockquote_depth = 4;
+            renderer.render_metadata_block(MetadataState {
+                content: "title: 日本語のとても長いタイトル\nnote: value\n".to_string(),
+            });
+            let doc = renderer.finish();
+            assert_all_lines_fit(&doc, width);
+        }
+        for width in 3..=12u16 {
+            let mut renderer = MarkdownRenderer::new(MarkdownRenderOptions {
+                width,
+                theme_color: Color::Yellow,
+            });
+            renderer.blockquote_depth = 1;
+            renderer.render_metadata_block(MetadataState {
+                content: "title: Secret\n".to_string(),
+            });
+            let doc = renderer.finish();
+            assert_all_lines_fit(&doc, width);
+            for line in &doc.lines {
+                let text = line_text(line);
+                assert!(text.starts_with("│ "), "width {}: {:?}", width, text);
+            }
+        }
 
-        let nested = render("![**bold** `code`](img) tail\n");
-        assert_eq!(nested.images[0].alt, "bold code");
-        let text = all_text(&nested);
-        assert_eq!(text.matches("bold").count(), 1);
-        assert_eq!(text.matches("code").count(), 1);
+        for width in [1u16, 8, 15, 40] {
+            let doc = render_width("---\n---\n\nBody\n", width);
+            assert_all_lines_fit(&doc, width);
+            if width >= 4 {
+                assert!(all_text(&doc).contains("Body"));
+            }
+        }
+        let long_cjk = concat!(
+            "---\n",
+            "title: 日本語のとても長いタイトルですこれはさらに長い説明です\n",
+            "---\n\n",
+            "# After\n\n",
+            "alpha beta gamma delta epsilon zeta [link](https://x) and ![pic](p.png)\n",
+        );
+        for width in [8u16, 15, 20, 40, 80] {
+            let doc = render_width(long_cjk, width);
+            assert_all_lines_fit(&doc, width);
+            assert_eq!(doc.headings.len(), 1);
+            assert_eq!(doc.headings[0].title, "After");
+            let heading_line = doc
+                .lines
+                .iter()
+                .position(|line| line_text(line).contains("After"))
+                .expect("heading line");
+            assert_eq!(doc.headings[0].line_index, heading_line);
+            assert_eq!(doc.links.len(), 1);
+            let link = &doc.links[0];
+            assert_eq!(link.label, "link");
+            assert_eq!(link.target, "https://x");
+            let link_line = doc
+                .lines
+                .iter()
+                .position(|line| line_text(line).contains("link"))
+                .expect("link line");
+            assert_eq!(link.line_index, link_line);
+            assert!(line_text(&doc.lines[link.line_index]).contains("link"));
+            assert!((link.col_end as usize) <= line_text(&doc.lines[link.line_index]).width());
+            assert_eq!(doc.images.len(), 1);
+            let image = &doc.images[0];
+            assert_eq!(image.alt, "pic");
+            assert_eq!(image.target, "p.png");
+            let image_line = doc
+                .lines
+                .iter()
+                .position(|line| line_text(line).contains("[Image:"))
+                .expect("image line");
+            assert_eq!(image.line_index, image_line);
+            assert!(line_text(&doc.lines[image.line_index]).contains("[Image:"));
+            assert!(all_text(&doc).contains("pic]"));
+            if width >= 20 {
+                let bottom = doc
+                    .lines
+                    .iter()
+                    .position(|line| line_text(line).contains('└'))
+                    .expect("frontmatter bottom border");
+                assert!(bottom >= 2, "frontmatter should wrap: {:?}", doc.lines);
+                assert!(heading_line > bottom);
+            }
+        }
+        let control = render_width("---\ntitle: a\tb\x1b[31mred\x07\n---\n\nBody\n", 40);
+        assert_document_sanitized(&control);
+        let text = all_text(&control);
+        assert!(text.contains("a    b[31mred"), "{}", text);
+        assert!(!text.contains('\x1b'));
+        assert!(!text.contains('\x07'));
     }
 
     #[test]
     fn test_sanitization_across_all_rendered_elements() {
+        let doc = render("a\tb\x1b[31mred\x07\u{0008}end\n\n```\ncode\t\x1b[2J\n```\n");
+        let text = all_text(&doc);
+        assert!(text.contains("a    b[31mredend"));
+        assert!(!text.contains('\x1b'));
+        assert!(!text.contains('\x07'));
+        assert!(!text.contains('\u{0008}'));
+        assert!(text.contains("code    [2J"));
+
         let content = concat!(
             "# Head\x1b[31mTitle\n\n",
             "Text\x1b[0m\ttab\n\n",
@@ -2688,343 +3397,38 @@ mod tests {
         assert_eq!(direct.images[0].target, "img[4m.png");
 
         let empty_lang = render("```\x1b\nplain\n```\n");
-        let texts: Vec<String> = empty_lang.lines.iter().map(line_text).collect();
+        let texts = line_texts(&empty_lang);
         assert_eq!(texts, vec!["│ plain".to_string()]);
     }
 
     #[test]
-    fn test_slugify_unicode_duplicates_and_punctuation() {
-        let doc = render("# 日本語\n\n# 日本語\n\n# foo\n\n# foo-1\n\n# foo\n");
-        let slugs: Vec<&str> = doc.headings.iter().map(|h| h.slug.as_str()).collect();
-        assert_eq!(slugs, vec!["日本語", "日本語-1", "foo", "foo-1", "foo-2"]);
-
-        let doc = render("# Hello, World!  Again\n\n# A.B/C_D-E\n\n# İstanbul\n");
-        assert_eq!(doc.headings[0].slug, "hello-world--again");
-        assert_eq!(doc.headings[1].slug, "abc_d-e");
-        assert_eq!(doc.headings[2].slug, "istanbul");
-    }
-
-    #[test]
-    fn test_code_block_unknown_and_empty_language() {
-        let doc = render("```notalang\nhello world\n```\n");
-        let texts: Vec<String> = doc.lines.iter().map(line_text).collect();
-        assert_eq!(
-            texts,
-            vec!["│ notalang".to_string(), "│ hello world".to_string()]
-        );
-
-        let doc = render("```\nplain text\n```\n");
-        let texts: Vec<String> = doc.lines.iter().map(line_text).collect();
-        assert_eq!(texts, vec!["│ plain text".to_string()]);
-
-        let doc = render("    indented code\n");
-        let texts: Vec<String> = doc.lines.iter().map(line_text).collect();
-        assert_eq!(texts, vec!["│ indented code".to_string()]);
-    }
-
-    #[test]
-    fn test_table_empty_column_alignment_and_cell_sanitization() {
-        let doc = render("| A |  |\n| --- | --- |\n| 1\x1b[31m |  |\n");
-        let text = all_text(&doc);
-        assert!(!text.contains('\x1b'));
-        assert!(text.contains("1[31m"), "{}", text);
-        let widths: Vec<usize> = doc
-            .lines
-            .iter()
-            .filter(|line| !line_text(line).trim().is_empty())
-            .map(|line| line_text(line).width())
-            .collect();
-        assert!(widths.len() >= 3);
-        assert!(
-            widths.windows(2).all(|pair| pair[0] == pair[1]),
-            "misaligned table widths: {:?}",
-            widths
-        );
-
-        let cjk = render("| Name | Value |\n| --- | --- |\n| a | 1 |\n| 長い名前 | 2 |\n");
-        let widths: Vec<usize> = cjk
-            .lines
-            .iter()
-            .filter(|line| !line_text(line).trim().is_empty())
-            .map(|line| line_text(line).width())
-            .collect();
-        assert!(widths.len() >= 4);
-        assert!(
-            widths.windows(2).all(|pair| pair[0] == pair[1]),
-            "misaligned CJK table widths: {:?}",
-            widths
-        );
-    }
-    #[test]
-    fn test_gfm_table_alignment_styled_cells_and_cjk_width() {
-        let doc = render_width(
-            "| Left | Center | Right |\n| :--- | :---: | ---: |\n| L1 | C1 | R1 |\n| **bold** | `code` | [link](url) |\n| 日本 | 語 | 長い名前 |\n",
-            80,
-        );
-        let text = all_text(&doc);
-        for ch in ['┌', '─', '┬', '┐', '├', '┼', '┤', '└', '┴', '┘', '│'] {
-            assert!(text.contains(ch), "missing {} in {}", ch, text);
-        }
-        let row = doc
-            .lines
-            .iter()
-            .find(|line| line_text(line).contains("L1"))
-            .expect("alignment row");
-        assert_eq!(line_text(row), "│L1  │  C1  │      R1│");
-
-        let bold = doc
-            .lines
-            .iter()
-            .flat_map(|line| line.spans.iter())
-            .find(|span| span.content.contains("bold"))
-            .expect("bold cell");
-        assert!(bold.style.add_modifier.contains(Modifier::BOLD));
-        let code = doc
-            .lines
-            .iter()
-            .flat_map(|line| line.spans.iter())
-            .find(|span| span.content.contains("code"))
-            .expect("code cell");
-        assert_eq!(code.style.bg, Some(Color::Rgb(45, 45, 55)));
-        let link = doc
-            .lines
-            .iter()
-            .flat_map(|line| line.spans.iter())
-            .find(|span| span.content.contains("link"))
-            .expect("link cell");
-        assert!(link.style.add_modifier.contains(Modifier::UNDERLINED));
-
-        for line in &doc.lines {
-            assert!(
-                line_text(line).width() <= 80,
-                "table line overflows: {:?}",
-                line_text(line)
-            );
-        }
-        assert!(text.contains("長い名前"));
-    }
-
-    #[test]
-    fn test_gfm_table_shrinks_and_wraps_cells_with_cjk_and_styles() {
+    fn test_prewrapped_all_constructs_and_rules_fit_widths() {
         let content = concat!(
-            "| Alpha | Japanese | Value |\n",
-            "| --- | --- | --- |\n",
-            "| **supercalifragilistic** | 日本語のとても長いセルです | another-long-value |\n",
+            "# Heading 日本語 👨‍👩‍👧‍👦\n\n",
+            "A paragraph with enough words and 日本語の長い文章 and e\u{301} combining to wrap.\n\n",
+            "> outer blockquote words that wrap across several lines 日本語\n",
+            ">\n",
+            "> > nested blockquote words that wrap across several lines 日本語\n\n",
+            "- item one with enough words to wrap across lines 日本語\n",
+            "  - nested item with enough words to wrap across lines 日本語\n",
+            "    1. ordered nested item with enough words to wrap\n\n",
+            "```rust\nfn main() { let text = \"日本語のとても長い行と👨‍👩‍👧‍👦e\u{301}\"; }\n```\n\n",
+            "---\n",
         );
-        let doc = render_width(content, 36);
-        let texts: Vec<String> = doc.lines.iter().map(line_text).collect();
-        for text in &texts {
-            assert!(
-                text.width() <= 36,
-                "table line overflows width 36: {:?}",
-                text
-            );
-        }
-        assert!(texts.len() > 6, "expected wrapped rows: {:?}", texts);
-        assert!(texts[0].starts_with('┌'));
-        assert!(texts.last().unwrap().starts_with('└'));
-        // Every top-border column must be at least the minimum width (3).
-        let top_inner: String = texts[0].chars().skip(1).collect();
-        let top_inner = top_inner.trim_end_matches('┐');
-        for segment in top_inner.split('┬') {
-            assert!(
-                segment.chars().count() >= 3,
-                "column narrower than minimum: {:?} in {:?}",
-                segment,
-                texts
-            );
-        }
-        // Wrapped bold cell spans keep their style.
-        let bold_parts: Vec<&Span<'static>> = doc
-            .lines
-            .iter()
-            .flat_map(|line| line.spans.iter())
-            .filter(|span| {
-                span.content.contains("super")
-                    || span.content.contains("cali")
-                    || span.content.contains("stic")
-            })
-            .collect();
-        assert!(!bold_parts.is_empty());
-        assert!(bold_parts
-            .iter()
-            .all(|span| span.style.add_modifier.contains(Modifier::BOLD)));
-        let all: String = texts.join("");
-        assert!(all.contains('日'));
-        assert!(all.contains('本'));
-        assert!(all.contains('語'));
-    }
-
-    #[test]
-    fn test_table_narrow_card_fallback_and_tiny_widths() {
-        let content = "| Name | Value |\n| --- | --- |\n| alpha | beta |\n| 日本 | 語 |\n";
-        for width in [20u16, 10, 8, 5, 1] {
+        for width in (1..=10u16).chain([12, 16, 20, 24, 40]) {
             let doc = render_width(content, width);
-            let text = all_text(&doc);
-            assert!(!text.is_empty(), "empty output for width {}", width);
-            for line in &doc.lines {
-                assert!(
-                    line_text(line).width() <= width as usize,
-                    "line overflows width {}: {:?}",
-                    width,
-                    line_text(line)
-                );
-            }
-            if width >= 8 {
-                assert!(text.contains('┌'), "expected card border: {}", text);
-                assert!(text.contains('└'), "expected card border: {}", text);
-            }
-            if width >= 10 {
-                assert!(text.contains("Name"), "{}", text);
-                assert!(text.contains("Value"), "{}", text);
-                assert!(text.contains("alpha"), "{}", text);
-                assert!(text.contains("beta"), "{}", text);
-            }
+            assert_all_lines_fit(&doc, width);
+            assert!(!doc.lines.is_empty());
         }
-        let narrow = render_width(content, 20);
-        let text = all_text(&narrow);
-        assert!(text.contains("Name"));
-        assert!(text.contains("alpha"));
-        assert!(
-            !text.contains("┬"),
-            "narrow table should use card layout: {}",
-            text
-        );
-    }
 
-    #[test]
-    fn test_prewrapped_paragraphs_and_blockquote_prefix_repeat() {
-        let para = render_width(
-            "This is a long paragraph with enough words to wrap cleanly across lines.",
-            20,
-        );
-        let para_texts: Vec<String> = para.lines.iter().map(line_text).collect();
-        assert!(para_texts.len() > 1, "{:?}", para_texts);
-        for line in &para.lines {
-            assert!(line_text(line).width() <= 20, "{:?}", line_text(line));
+        let content = "> > > > > # Heading\n>\n> > > > > ---\n";
+        for width in 1..=12u16 {
+            let doc = render_width(content, width);
+            assert_all_lines_fit(&doc, width);
         }
-        assert!(para.prewrapped);
-
-        let quoted = render_width(
-            "> This is a long quoted paragraph that must repeat the quote prefix on wrapped lines.",
-            24,
-        );
-        let quoted_texts: Vec<String> = quoted.lines.iter().map(line_text).collect();
-        assert!(quoted_texts.len() > 1, "{:?}", quoted_texts);
-        for text in &quoted_texts {
-            assert!(text.starts_with("│ "), "missing quote prefix: {:?}", text);
-            assert!(text.width() <= 24, "quoted line overflow: {:?}", text);
-        }
-        let first = quoted.lines[0].spans[0].clone();
-        assert_eq!(first.content.as_ref(), "│ ");
-        assert_eq!(first.style.fg, Some(Color::Yellow));
-        let continuation = quoted
-            .lines
-            .iter()
-            .skip(1)
-            .find(|line| !line_text(line).trim().is_empty())
-            .unwrap();
-        assert_eq!(continuation.spans[0].content.as_ref(), "│ ");
-        assert_eq!(continuation.spans[0].style.fg, Some(Color::Yellow));
-    }
-
-    #[test]
-    fn test_prewrapped_nested_lists_hanging_indent() {
-        let doc = render_width(
-            "- alpha beta gamma delta epsilon zeta eta theta\n  - nested alpha beta gamma delta epsilon zeta\n",
-            24,
-        );
-        let texts: Vec<String> = doc.lines.iter().map(line_text).collect();
-        for text in &texts {
-            assert!(text.width() <= 24, "list line overflow: {:?}", text);
-        }
-        assert!(
-            texts.iter().any(|text| text.starts_with("• alpha")),
-            "{:?}",
-            texts
-        );
-        assert!(
-            texts
-                .iter()
-                .any(|text| text.starts_with("  ") && !text.starts_with("  ◦")),
-            "missing outer continuation indent: {:?}",
-            texts
-        );
-        assert!(
-            texts.iter().any(|text| text.starts_with("  ◦ nested")),
-            "missing nested marker: {:?}",
-            texts
-        );
-        assert!(
-            texts
-                .iter()
-                .any(|text| text.starts_with("    ") && !text.starts_with("  ◦")),
-            "missing nested continuation indent: {:?}",
-            texts
-        );
-    }
-
-    #[test]
-    fn test_post_wrap_heading_link_and_image_line_indices() {
-        let content = concat!(
-            "alpha beta gamma delta epsilon [link](u)\n\n",
-            "# Top\n\n",
-            "alpha beta gamma delta epsilon ![pic](p)\n\n",
-            "## After Wrap\n",
-        );
-        let doc = render_width(content, 20);
-        assert_eq!(doc.headings.len(), 2);
-        assert_eq!(doc.headings[0].title, "Top");
-        assert_eq!(doc.headings[1].title, "After Wrap");
-        assert!(doc.headings[1].line_index > doc.headings[0].line_index);
-        assert!(line_text(&doc.lines[doc.headings[0].line_index]).contains("Top"));
-        assert!(line_text(&doc.lines[doc.headings[1].line_index]).contains("After Wrap"));
-
-        assert_eq!(doc.links.len(), 1);
-        let link = &doc.links[0];
-        assert!(
-            link.line_index > 0,
-            "link should be on wrapped line: {:?}",
-            link
-        );
-        let link_line = &doc.lines[link.line_index];
-        assert!(line_text(link_line).contains("link"));
-        assert_eq!(link.col_start, 14);
-        assert_eq!(link.col_end, 18);
-        assert_eq!(line_text(link_line), "delta epsilon link");
-        assert!((link.col_end as usize) <= line_text(link_line).width());
-        assert_eq!(link.label, "link");
-
-        assert_eq!(doc.images.len(), 1);
-        let image = &doc.images[0];
-        assert!(
-            image.line_index > 0,
-            "image should be on wrapped line: {:?}",
-            image
-        );
-        assert!(line_text(&doc.lines[image.line_index]).contains("[Image: pic]"));
-        assert!(doc.lines[image.line_index].width() <= 20);
-    }
-
-    #[test]
-    fn test_yaml_frontmatter_narrow_widths_do_not_panic() {
-        for width in [1u16, 8, 15, 40] {
-            let doc = render_width("---\ntitle: Secret\nauthor: Someone\n---\n\nBody\n", width);
-            let text = all_text(&doc);
-            assert!(!text.is_empty());
-            if width >= 4 {
-                assert!(text.contains("Body"), "{}", text);
-            } else {
-                assert!(text.contains('B'), "{}", text);
-            }
-            for line in &doc.lines {
-                assert!(
-                    line_text(line).width() <= width as usize,
-                    "{:?}",
-                    line_text(line)
-                );
-            }
-        }
+        let doc = render_width("# Heading\n", 1);
+        assert_all_lines_fit(&doc, 1);
+        assert!(doc.lines.iter().any(|line| line_text(line).contains('─')));
     }
 
     #[test]
@@ -3063,556 +3467,5 @@ mod tests {
         let one = truncate_spans_to_width(&[Span::raw("e\u{301}")], 1);
         assert_eq!(one[0].content.as_ref(), "e\u{301}");
         assert_eq!(one[0].content.as_ref().width(), 1);
-    }
-
-    #[test]
-    fn test_wrap_code_spans_recomputes_limit_after_wrap() {
-        let content = concat!(
-            "> ```rust\n",
-            "> fn main() { println!(\"日本語のとても長いコード行\"); }\n",
-            "> ```\n",
-        );
-        for width in 1..=10u16 {
-            let doc = render_width(content, width);
-            assert_all_lines_fit(&doc, width);
-            if width >= 5 {
-                for line in &doc.lines {
-                    let text = line_text(line);
-                    assert!(
-                        text.starts_with("│ │ "),
-                        "missing blockquote code prefix at width {}: {:?}",
-                        width,
-                        text
-                    );
-                }
-            }
-        }
-        // Width 5 has a 4-column prefix and only 1 column for content: a
-        // 2-column CJK cluster on a continuation line must become an ellipsis,
-        // not overflow to 6 columns.
-        let doc = render_width("> ```\n> 日本\n> ```\n", 5);
-        assert_all_lines_fit(&doc, 5);
-        assert!(all_text(&doc).contains('…'));
-
-        let listed = "- item\n\n  ```rust\n  fn 日本() {}\n  ```\n";
-        for width in 1..=10u16 {
-            let doc = render_width(listed, width);
-            assert_all_lines_fit(&doc, width);
-        }
-        let plain = "```\n日本語のとても長いコード行です👨‍👩‍👧‍👦e\u{301}\n```\n";
-        for width in 1..=10u16 {
-            let doc = render_width(plain, width);
-            assert_all_lines_fit(&doc, width);
-        }
-    }
-
-    #[test]
-    fn test_deep_prefixes_are_capped_to_width() {
-        for width in 1..=10u16 {
-            let quoted_para = "> > > > > > > > This is a deeply nested blockquote paragraph.\n";
-            let doc = render_width(quoted_para, width);
-            assert_all_lines_fit(&doc, width);
-
-            let quoted_heading = "> > > > > # Heading\n>\n> > > > > ---\n";
-            let doc = render_width(quoted_heading, width);
-            assert_all_lines_fit(&doc, width);
-
-            let quoted_table = "> | A | B |\n> | --- | --- |\n> | 1 | 2 |\n";
-            let doc = render_width(quoted_table, width);
-            assert_all_lines_fit(&doc, width);
-
-            let quoted_list = "> > > > > - alpha beta gamma delta epsilon\n";
-            let doc = render_width(quoted_list, width);
-            assert_all_lines_fit(&doc, width);
-        }
-
-        // One quote level keeps "│ " whenever width >= 3.
-        for width in 3..=10u16 {
-            let doc = render_width("> alpha beta gamma delta epsilon\n", width);
-            assert_all_lines_fit(&doc, width);
-            for line in &doc.lines {
-                let text = line_text(line);
-                assert!(text.starts_with("│ "), "width {}: {:?}", width, text);
-            }
-        }
-        // Two nested quote levels keep "│ │ " whenever width >= 5.
-        for width in 5..=12u16 {
-            let doc = render_width("> > alpha beta gamma delta epsilon zeta eta theta\n", width);
-            assert_all_lines_fit(&doc, width);
-            for line in &doc.lines {
-                let text = line_text(line);
-                assert!(text.starts_with("│ │ "), "width {}: {:?}", width, text);
-            }
-        }
-    }
-
-    #[test]
-    fn test_ordinary_pipe_space_wraps_but_quote_prefix_stays_attached() {
-        let doc = render_width("abc│ def", 6);
-        let texts: Vec<String> = doc.lines.iter().map(line_text).collect();
-        assert_eq!(texts, vec!["abc│".to_string(), "def".to_string()]);
-        assert_all_lines_fit(&doc, 6);
-
-        let quoted = render_width("> alpha beta gamma", 10);
-        let quoted_texts: Vec<String> = quoted.lines.iter().map(line_text).collect();
-        assert!(quoted_texts.len() > 1, "{:?}", quoted_texts);
-        for text in &quoted_texts {
-            assert!(text.starts_with("│ "), "missing quote prefix: {:?}", text);
-            assert!(text.width() <= 10, "quoted line overflow: {:?}", text);
-        }
-        assert_all_lines_fit(&quoted, 10);
-    }
-
-    #[test]
-    fn test_metadata_block_with_deep_prefix_stays_within_width() {
-        for width in 1..=12u16 {
-            let mut renderer = MarkdownRenderer::new(MarkdownRenderOptions {
-                width,
-                theme_color: Color::Yellow,
-            });
-            renderer.blockquote_depth = 4;
-            renderer.render_metadata_block(MetadataState {
-                content: "title: 日本語のとても長いタイトル\nnote: value\n".to_string(),
-            });
-            let doc = renderer.finish();
-            assert_all_lines_fit(&doc, width);
-        }
-        for width in 3..=12u16 {
-            let mut renderer = MarkdownRenderer::new(MarkdownRenderOptions {
-                width,
-                theme_color: Color::Yellow,
-            });
-            renderer.blockquote_depth = 1;
-            renderer.render_metadata_block(MetadataState {
-                content: "title: Secret\n".to_string(),
-            });
-            let doc = renderer.finish();
-            assert_all_lines_fit(&doc, width);
-            for line in &doc.lines {
-                let text = line_text(line);
-                assert!(text.starts_with("│ "), "width {}: {:?}", width, text);
-            }
-        }
-    }
-
-    #[test]
-    fn test_table_empty_header_only_and_mismatched_rows() {
-        let empty = render_table_direct(40, TableState::new(Vec::new()));
-        assert!(empty.lines.is_empty());
-        let mut zero_cols = TableState::new(Vec::new());
-        zero_cols.rows = vec![Vec::new()];
-        let zero_cols = render_table_direct(40, zero_cols);
-        assert!(zero_cols.lines.is_empty());
-
-        for width in [24u16, 40, 80] {
-            let doc = render_width("| H1 | H2 |\n| --- | --- |\n", width);
-            assert!(
-                !doc.lines.is_empty(),
-                "header-only table missing at {}",
-                width
-            );
-            assert_all_lines_fit(&doc, width);
-            let text = all_text(&doc);
-            assert!(text.contains("H1"), "{}", text);
-            assert!(text.contains("H2"), "{}", text);
-            let widths: Vec<usize> = doc
-                .lines
-                .iter()
-                .filter(|line| !line_text(line).trim().is_empty())
-                .map(|line| line_text(line).width())
-                .collect();
-            assert!(widths.len() >= 3);
-            assert!(widths.windows(2).all(|pair| pair[0] == pair[1]));
-        }
-
-        for width in [24u16, 40] {
-            let mut table =
-                TableState::new(vec![Alignment::Left, Alignment::Center, Alignment::Right]);
-            table.header_rows = 1;
-            table.rows = vec![
-                vec![cell("H1"), cell("H2")],
-                vec![cell("a"), cell("b"), cell("c")],
-                vec![cell("on")],
-                vec![cell("x"), cell(""), cell("z")],
-            ];
-            let doc = render_table_direct(width, table);
-            assert_all_lines_fit(&doc, width);
-            let texts: Vec<String> = doc.lines.iter().map(line_text).collect();
-            assert!(texts.len() >= 5, "{:?}", texts);
-            let widths: Vec<usize> = texts.iter().map(|text| text.width()).collect();
-            assert!(
-                widths.windows(2).all(|pair| pair[0] == pair[1]),
-                "misaligned mismatched table: {:?}",
-                texts
-            );
-            let joined = texts.join("\n");
-            for needle in ["H1", "H2", "a", "b", "c", "on", "x", "z"] {
-                assert!(joined.contains(needle), "missing {} in {}", needle, joined);
-            }
-            if width == 40 {
-                let row = texts
-                    .iter()
-                    .find(|text| text.contains('a') && text.contains('c'))
-                    .expect("aligned row");
-                assert_eq!(row, "│a  │ b │  c│", "{:?}", texts);
-            }
-        }
-
-        // Header row shorter than data rows and empty cells stay aligned.
-        let mut short_header = TableState::new(vec![Alignment::None, Alignment::None]);
-        short_header.header_rows = 1;
-        short_header.rows = vec![
-            vec![cell("H")],
-            vec![cell(""), cell("")],
-            vec![cell("1"), cell("2"), cell("3")],
-        ];
-        let doc = render_table_direct(40, short_header);
-        assert_all_lines_fit(&doc, 40);
-        let texts: Vec<String> = doc.lines.iter().map(line_text).collect();
-        let widths: Vec<usize> = texts.iter().map(|text| text.width()).collect();
-        assert!(widths.windows(2).all(|pair| pair[0] == pair[1]));
-        let joined = texts.join("\n");
-        for needle in ["H", "1", "2", "3"] {
-            assert!(joined.contains(needle), "missing {} in {}", needle, joined);
-        }
-    }
-
-    #[test]
-    fn test_table_wraps_wide_clusters_at_boundary_without_overflow() {
-        let mut table = TableState::new(vec![Alignment::None, Alignment::None]);
-        table.header_rows = 1;
-        let long = "x".repeat(100);
-        table.rows = vec![
-            vec![cell("H"), cell("Value")],
-            vec![cell("ab日"), cell(&long)],
-            vec![cell("ab👨‍👩‍👧"), cell(&long)],
-            vec![cell("ae\u{301}日"), cell(&long)],
-            vec![cell("日本語"), cell(&long)],
-        ];
-        let doc = render_table_direct(24, table);
-        assert_all_lines_fit(&doc, 24);
-        let texts: Vec<String> = doc.lines.iter().map(line_text).collect();
-        let widths: Vec<usize> = texts.iter().map(|text| text.width()).collect();
-        assert!(
-            widths.windows(2).all(|pair| pair[0] == pair[1]),
-            "misaligned table: {:?}",
-            texts
-        );
-        assert!(widths.iter().all(|width| *width == 24), "{:?}", widths);
-        let top = &texts[0];
-        let inner = top.trim_start_matches('┌').trim_end_matches('┐');
-        let segments: Vec<usize> = inner.split('┬').map(|segment| segment.width()).collect();
-        assert_eq!(segments, vec![3, 18], "{:?}", top);
-        let joined = texts.join("\n");
-        assert!(joined.contains('日'));
-        assert!(joined.contains("👨‍👩‍👧"), "{}", joined);
-        assert!(joined.contains("e\u{301}"), "{}", joined);
-
-        // The same content through the markdown parser stays aligned at
-        // several widths, including widths just above the card fallback.
-        let parsed = concat!(
-            "| A | B | C |\n",
-            "| --- | --- | --- |\n",
-            "| ab日 | e\u{301}日本語 | 👨‍👩‍👧‍👦 |\n",
-            "| 日本語 | x | y |\n",
-        );
-        for width in [24u16, 25, 30, 36, 40, 80] {
-            let doc = render_width(parsed, width);
-            assert_all_lines_fit(&doc, width);
-            let widths: Vec<usize> = doc
-                .lines
-                .iter()
-                .filter(|line| !line_text(line).trim().is_empty())
-                .map(|line| line_text(line).width())
-                .collect();
-            assert!(
-                widths.windows(2).all(|pair| pair[0] == pair[1]),
-                "width {} misaligned: {:?}",
-                width,
-                doc.lines.iter().map(line_text).collect::<Vec<_>>()
-            );
-        }
-    }
-
-    #[test]
-    fn test_table_proportional_shrinking_and_fit_widths() {
-        assert_eq!(fit_table_widths(&[10, 10], 20), vec![10, 10]);
-        assert_eq!(fit_table_widths(&[10, 10, 10], 15), vec![5, 5, 5]);
-        assert_eq!(fit_table_widths(&[4, 10], 10), vec![4, 6]);
-        assert_eq!(fit_table_widths(&[4, 4, 4], 10), vec![4, 3, 3]);
-        assert_eq!(fit_table_widths(&[10, 10], 6), vec![3, 3]);
-        for natural in [
-            vec![3usize, 3, 3],
-            vec![4, 10],
-            vec![3, 100],
-            vec![50, 20, 10, 4],
-        ] {
-            let floors: Vec<usize> = natural.iter().map(|w| (*w).min(3)).collect();
-            let floor_sum: usize = floors.iter().sum();
-            let total: usize = natural.iter().sum();
-            for budget in floor_sum..total {
-                let widths = fit_table_widths(&natural, budget);
-                assert_eq!(widths.len(), natural.len());
-                assert_eq!(widths.iter().sum::<usize>(), budget);
-                for (idx, width) in widths.iter().enumerate() {
-                    assert!(*width >= floors[idx], "{:?}", widths);
-                    assert!(*width <= natural[idx], "{:?}", widths);
-                }
-            }
-        }
-
-        let content = format!(
-            "| ID | Japanese | Notes |\n| --- | --- | --- |\n| 1 | 日本語 | {} |\n",
-            "longword".repeat(20)
-        );
-        for width in [24u16, 25, 30, 36, 40, 80] {
-            let doc = render_width(&content, width);
-            assert_all_lines_fit(&doc, width);
-            let texts: Vec<String> = doc.lines.iter().map(line_text).collect();
-            let widths: Vec<usize> = texts.iter().map(|text| text.width()).collect();
-            assert!(
-                widths.windows(2).all(|pair| pair[0] == pair[1]),
-                "width {} misaligned: {:?}",
-                width,
-                texts
-            );
-            let top = &texts[0];
-            assert!(top.starts_with('┌'), "{}", top);
-            let inner = top.trim_start_matches('┌').trim_end_matches('┐');
-            for segment in inner.split('┬') {
-                assert!(
-                    segment.width() >= 3,
-                    "column narrower than 3 at width {}: {:?}",
-                    width,
-                    top
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_table_card_fallback_in_blockquote_preserves_prefix() {
-        let content = concat!(
-            "> | Name | Value |\n",
-            "> | --- | --- |\n",
-            "> | alpha | beta |\n",
-            "> | 日本 | 語 |\n",
-        );
-        for width in 1..=10u16 {
-            let doc = render_width(content, width);
-            assert!(!doc.lines.is_empty(), "empty output at width {}", width);
-            assert_all_lines_fit(&doc, width);
-        }
-        for width in [20u16, 10, 8, 5] {
-            let doc = render_width(content, width);
-            assert_all_lines_fit(&doc, width);
-            let texts: Vec<String> = doc.lines.iter().map(line_text).collect();
-            assert!(
-                texts
-                    .iter()
-                    .filter(|text| !text.trim().is_empty())
-                    .all(|text| text.starts_with("│ ")),
-                "missing quote prefix at width {}: {:?}",
-                width,
-                texts
-            );
-        }
-        let narrow = render_width(content, 20);
-        let text = all_text(&narrow);
-        assert!(text.contains("Name"), "{}", text);
-        assert!(text.contains("alpha"), "{}", text);
-        assert!(!text.contains('┬'), "{}", text);
-    }
-
-    #[test]
-    fn test_table_links_and_images_do_not_leak_metadata_or_styles() {
-        let content = concat!(
-            "| Name | Link | Image |\n",
-            "| --- | --- | --- |\n",
-            "| a | [site](https://example.com) | ![pic](p.png) |\n",
-            "| b | ![inner](i.png) | [plain](u) |\n\n",
-            "After [real](https://real.example) and ![realpic](r.png)\n",
-        );
-        for width in [80u16, 30] {
-            let doc = render_width(content, width);
-            assert_all_lines_fit(&doc, width);
-            assert_eq!(doc.links.len(), 1, "width {}", width);
-            assert_eq!(doc.images.len(), 1, "width {}", width);
-            let link = &doc.links[0];
-            assert_eq!(link.label, "real");
-            assert_eq!(link.target, "https://real.example");
-            let image = &doc.images[0];
-            assert_eq!(image.alt, "realpic");
-            assert_eq!(image.target, "r.png");
-            assert!(
-                line_text(&doc.lines[link.line_index]).contains("real"),
-                "link line index {} wrong at width {}: {:?}",
-                link.line_index,
-                width,
-                doc.lines.iter().map(line_text).collect::<Vec<_>>()
-            );
-            assert!(
-                line_text(&doc.lines[image.line_index]).contains("[Image:"),
-                "image line index {} wrong at width {}",
-                image.line_index,
-                width
-            );
-            assert!((link.col_end as usize) <= line_text(&doc.lines[link.line_index]).width());
-
-            let all = all_text(&doc);
-            assert!(all.contains("[Image:"), "{}", all);
-            assert!(all.contains("pic]"), "{}", all);
-            assert!(all.contains("inner]"), "{}", all);
-            assert!(all.contains("site"), "{}", all);
-            assert!(all.contains("plain"), "{}", all);
-            if width >= 80 {
-                assert!(all.contains("[Image: pic]"), "{}", all);
-                assert!(all.contains("[Image: inner]"), "{}", all);
-            }
-            assert!(
-                !all.contains("(https://example.com)"),
-                "table link suffix should not be rendered: {}",
-                all
-            );
-            assert!(all.contains("(https://real.example)"), "{}", all);
-            let site = doc
-                .lines
-                .iter()
-                .flat_map(|line| line.spans.iter())
-                .find(|span| span.content.contains("site"))
-                .expect("table link span");
-            assert!(site.style.add_modifier.contains(Modifier::UNDERLINED));
-            assert_eq!(site.style.fg, Some(Color::Cyan));
-            let pic = doc
-                .lines
-                .iter()
-                .flat_map(|line| line.spans.iter())
-                .find(|span| span.content.contains("[Image:"))
-                .expect("table image span");
-            assert_eq!(pic.style.fg, Some(Color::Magenta));
-            assert!(pic.style.add_modifier.contains(Modifier::ITALIC));
-        }
-    }
-
-    #[test]
-    fn test_prewrapped_all_constructs_fit_widths() {
-        let content = concat!(
-            "# Heading 日本語 👨‍👩‍👧‍👦\n\n",
-            "A paragraph with enough words and 日本語の長い文章 and e\u{301} combining to wrap.\n\n",
-            "> outer blockquote words that wrap across several lines 日本語\n",
-            ">\n",
-            "> > nested blockquote words that wrap across several lines 日本語\n\n",
-            "- item one with enough words to wrap across lines 日本語\n",
-            "  - nested item with enough words to wrap across lines 日本語\n",
-            "    1. ordered nested item with enough words to wrap\n\n",
-            "```rust\nfn main() { let text = \"日本語のとても長い行と👨‍👩‍👧‍👦e\u{301}\"; }\n```\n\n",
-            "---\n",
-        );
-        for width in 1..=10u16 {
-            let doc = render_width(content, width);
-            assert_all_lines_fit(&doc, width);
-            assert!(!doc.lines.is_empty());
-        }
-        for width in [12u16, 16, 20, 24, 40] {
-            let doc = render_width(content, width);
-            assert_all_lines_fit(&doc, width);
-        }
-    }
-
-    #[test]
-    fn test_deeply_nested_lists_do_not_overflow_or_hang() {
-        let mut content = String::new();
-        for level in 0..20 {
-            content.push_str(&"  ".repeat(level));
-            content.push_str(&format!("- level {level} with some text\n"));
-        }
-        for width in [1u16, 5, 10] {
-            let doc = render_width(&content, width);
-            assert!(!doc.lines.is_empty(), "empty output at width {}", width);
-            assert_all_lines_fit(&doc, width);
-            let compact: String = doc.lines.iter().map(line_text).collect();
-            assert!(compact.contains('•'), "{}", compact);
-        }
-    }
-
-    #[test]
-    fn test_h1_rule_and_horizontal_rule_fit_with_prefixes() {
-        let content = "> > > > > # Heading\n>\n> > > > > ---\n";
-        for width in 1..=12u16 {
-            let doc = render_width(content, width);
-            assert_all_lines_fit(&doc, width);
-        }
-        let doc = render_width("# Heading\n", 1);
-        assert_all_lines_fit(&doc, 1);
-        assert!(doc.lines.iter().any(|line| line_text(line).contains('─')));
-    }
-
-    #[test]
-    fn test_yaml_frontmatter_empty_long_cjk_control_and_indices() {
-        for width in [1u16, 8, 15, 40] {
-            let doc = render_width("---\n---\n\nBody\n", width);
-            assert_all_lines_fit(&doc, width);
-            if width >= 4 {
-                assert!(all_text(&doc).contains("Body"));
-            }
-        }
-        let long_cjk = concat!(
-            "---\n",
-            "title: 日本語のとても長いタイトルですこれはさらに長い説明です\n",
-            "---\n\n",
-            "# After\n\n",
-            "alpha beta gamma delta epsilon zeta [link](https://x) and ![pic](p.png)\n",
-        );
-        for width in [8u16, 15, 20, 40, 80] {
-            let doc = render_width(long_cjk, width);
-            assert_all_lines_fit(&doc, width);
-            assert_eq!(doc.headings.len(), 1);
-            assert_eq!(doc.headings[0].title, "After");
-            let heading_line = doc
-                .lines
-                .iter()
-                .position(|line| line_text(line).contains("After"))
-                .expect("heading line");
-            assert_eq!(doc.headings[0].line_index, heading_line);
-            assert_eq!(doc.links.len(), 1);
-            let link = &doc.links[0];
-            assert_eq!(link.label, "link");
-            assert_eq!(link.target, "https://x");
-            let link_line = doc
-                .lines
-                .iter()
-                .position(|line| line_text(line).contains("link"))
-                .expect("link line");
-            assert_eq!(link.line_index, link_line);
-            assert!(line_text(&doc.lines[link.line_index]).contains("link"));
-            assert!((link.col_end as usize) <= line_text(&doc.lines[link.line_index]).width());
-            assert_eq!(doc.images.len(), 1);
-            let image = &doc.images[0];
-            assert_eq!(image.alt, "pic");
-            assert_eq!(image.target, "p.png");
-            let image_line = doc
-                .lines
-                .iter()
-                .position(|line| line_text(line).contains("[Image:"))
-                .expect("image line");
-            assert_eq!(image.line_index, image_line);
-            assert!(line_text(&doc.lines[image.line_index]).contains("[Image:"));
-            assert!(all_text(&doc).contains("pic]"));
-            if width >= 20 {
-                let bottom = doc
-                    .lines
-                    .iter()
-                    .position(|line| line_text(line).contains('└'))
-                    .expect("frontmatter bottom border");
-                assert!(bottom >= 2, "frontmatter should wrap: {:?}", doc.lines);
-                assert!(heading_line > bottom);
-            }
-        }
-        let control = render_width("---\ntitle: a\tb\x1b[31mred\x07\n---\n\nBody\n", 40);
-        assert_document_sanitized(&control);
-        let text = all_text(&control);
-        assert!(text.contains("a    b[31mred"), "{}", text);
-        assert!(!text.contains('\x1b'));
-        assert!(!text.contains('\x07'));
     }
 }
