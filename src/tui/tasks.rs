@@ -1,6 +1,9 @@
 use crate::core::{
-    config::TaskConfig, ssh::SshConnectionSpec, BackendOperationKind, FileOperationArgs,
-    ProgressUpdate, StorageBackend, StorageLocation, TaskData,
+    config::{DuplicateConfig, TaskConfig},
+    duplicate::SmartMarkCriterion,
+    ssh::SshConnectionSpec,
+    BackendOperationKind, DeleteTarget, FileOperationArgs, FileRef, ProgressUpdate, StorageBackend,
+    StorageLocation, TaskData,
 };
 use chrono::{DateTime, Local};
 use std::collections::VecDeque;
@@ -17,17 +20,19 @@ pub type TabId = u64;
 pub enum TaskKind {
     DuplicateSearch {
         root: PathBuf,
+        options: DuplicateConfig,
     },
     KeywordSearch {
         root: PathBuf,
         query: String,
     },
     DeleteFiles {
-        paths: Vec<PathBuf>,
+        targets: Vec<DeleteTarget>,
+        verify_hash: bool,
     },
     SmartMark {
-        paths: Vec<PathBuf>,
-        leave_newest: bool,
+        groups: Vec<Vec<FileRef>>,
+        criterion: SmartMarkCriterion,
     },
     Terminal {
         path: PathBuf,
@@ -97,7 +102,9 @@ impl TaskKind {
 
     pub fn dedupe_key(&self) -> Option<String> {
         match self {
-            TaskKind::DuplicateSearch { root } => Some(format!("dup:{}", root.display())),
+            TaskKind::DuplicateSearch { root, options } => {
+                Some(format!("dup:{}:{:?}", root.display(), options))
+            }
             TaskKind::KeywordSearch { root, query } => {
                 Some(format!("search:{}:{}", root.display(), query))
             }
@@ -551,7 +558,7 @@ pub fn spawn_core_task<F, Fut>(
                             format!("Deleted {} file(s), {} failed", deleted.len(), errors.len())
                         }
                     }
-                    TaskData::SmartMark { marks } => {
+                    TaskData::SmartMark { marks, .. } => {
                         format!("Marked {} file(s)", marks.len())
                     }
                 };
@@ -590,6 +597,7 @@ mod tests {
         let (id1, _) = mgr.add_task(
             TaskKind::DuplicateSearch {
                 root: PathBuf::from("/a"),
+                options: Default::default(),
             },
             "dup a".into(),
             PathBuf::from("/a"),
@@ -597,6 +605,7 @@ mod tests {
         let (id2, _) = mgr.add_task(
             TaskKind::DuplicateSearch {
                 root: PathBuf::from("/b"),
+                options: Default::default(),
             },
             "dup b".into(),
             PathBuf::from("/b"),
@@ -611,6 +620,7 @@ mod tests {
         let (id1, _) = mgr.add_task(
             TaskKind::DuplicateSearch {
                 root: PathBuf::from("/a"),
+                options: Default::default(),
             },
             "task1".into(),
             PathBuf::from("/a"),
@@ -658,6 +668,7 @@ mod tests {
         let (id1, token1) = mgr.add_task(
             TaskKind::DuplicateSearch {
                 root: PathBuf::from("/a"),
+                options: Default::default(),
             },
             "task1".into(),
             PathBuf::from("/a"),
@@ -665,6 +676,7 @@ mod tests {
         let (id2, token2) = mgr.add_task(
             TaskKind::DuplicateSearch {
                 root: PathBuf::from("/b"),
+                options: Default::default(),
             },
             "task2".into(),
             PathBuf::from("/b"),
@@ -714,6 +726,7 @@ mod tests {
         for i in 0..4 {
             let kind = TaskKind::DuplicateSearch {
                 root: PathBuf::from(format!("/{}", i)),
+                options: Default::default(),
             };
             let (id, _) = mgr.add_task(kind, format!("task{}", i), PathBuf::from("/"));
             mgr.mark_running(id);
@@ -740,7 +753,10 @@ mod tests {
         let backend: Arc<dyn StorageBackend> = Arc::new(crate::core::local::LocalBackend);
         let weak = Arc::downgrade(&backend);
         let (id, _) = mgr.add_task(
-            TaskKind::DuplicateSearch { root: "/".into() },
+            TaskKind::DuplicateSearch {
+                root: "/".into(),
+                options: Default::default(),
+            },
             "scan".into(),
             "/".into(),
         );
@@ -772,6 +788,7 @@ mod tests {
         let (id, _) = mgr.add_task(
             TaskKind::DuplicateSearch {
                 root: PathBuf::from("/a"),
+                options: Default::default(),
             },
             "task".into(),
             PathBuf::from("/a"),

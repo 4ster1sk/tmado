@@ -4001,7 +4001,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
 name = "tmado"
-version = "0.1.8"
+version = "0.1.10"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4012,6 +4012,7 @@ dependencies = [
  "crossterm",
  "env_logger",
  "flate2",
+ "futures",
  "image",
  "libc",
  "log",

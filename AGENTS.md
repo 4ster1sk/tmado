@@ -44,8 +44,10 @@ src/
     ssh_pty.rs       SFTP pipe と分離した SSH 認証用制御端末
     onedrive.rs      Microsoft Graph バックエンド、OAuth2 デバイスフロー、範囲読み取り検証
     rclone.rs        rclone CLI バックエンド、子プロセス RAII / キャンセル終了
-    duplicate.rs     重複検出（サイズ + BLAKE3 + キャッシュ）
-    search.rs        キーワード検索
+    file_ref.rs      バックエンド非依存の FileRef / ContentHash / LocationRegistry
+    walk.rs          共通ファイル走査と PathFilter（隠し・サイズ・拡張子・glob）
+    duplicate.rs     重複検出（サイズ + BLAKE3 + 並列ハッシュ + キャッシュ + 削除検証）
+    search.rs        キーワード検索（共通 walker を使用）
     cache.rs         SQLite ハッシュキャッシュ、TTL/LRU 整理
     paths.rs         XDG キャッシュ・状態データパス解決
     config.rs        設定読み込み、既定値、初回サンプル生成
@@ -78,6 +80,7 @@ tmado.toml.sample    全設定のコメント付きサンプル
 - **TUI**: `ratatui` + `crossterm`。`Component` trait で描画と入力処理を分離し、`App` が画面状態とフォーカスを管理します。
 - **バックエンド抽象化**: ストレージ固有処理は `src/core/` の `StorageBackend` 実装に閉じ込め、`BackendKind` / `BackendCapabilities` で機能差を表現します。TUI は `StorageBackend` と共通型のみを使います。
 - **タスク管理**: 検索・重複探索・ファイル操作・アクション・ターミナルは `TaskManager` で状態管理し、進捗・キャンセル・履歴を統一します。転送の衝突待ちは共通の通知・Tasks・ステータスバーから開き直せます。
+- **重複検出**: 共通の `FileRef` / `LocationRegistry` / `walk_files` / `PathFilter` を使い、サイズ + BLAKE3（並列・キャッシュ・ハードリンク折りたたみ）で検出します。重複ビューの削除は `DeleteTarget` のスキャン時メタデータと既定の再ハッシュを再検証してから実行します。設定は `[duplicates]`（既定: hidden 除外 / min_size 1 / max_size 0 / hash_concurrency 2 / verify_hash true）。
 - **タブと転送**: `WorkspaceTab` はバックエンド Arc・場所・一覧・選択を保持し、タスクは開始元タブ ID と backend handle/location を保持します。v0.1.4 では `WORKSPACE_TABS_ENABLED = false` でタブ UI・`Alt` ショートカット・タブクリック・`tab://` を無効化し、タスク復帰は単一タブ内で復元します（タブ有効化は v0.2.0）。`ssh://` / `od://` / `rc://` など URI 宛ての Copy/Move が `core::transfer` コーディネーターを使い、通常パスは従来のバックエンド操作を使います。転送先は Local / SSH / rclone / OneDrive（SharePoint 含む）に対応し、OneDrive は upload session と `deferCommit`、rclone は一時ファイル + `moveto` を使います（原子的 no-clobber の完全保証はありません）。
 - **プレビュー**: テキスト/画像/アーカイブの読み込みとデコード/エンコード/ハイライトはワーカーで行い、選択変更時は古いリクエストを破棄します。`.md` / `.markdown` / `.mdown` / `.mkd` は `pulldown-cmark` ベースの組み込み Markdown レンダラーで整形表示し、Preview の `v` で `Rendered` / `Raw` を切り替えられます。組み込み Markdown は GFM 表（CJK 幅対応の比例縮小・セル折り返し・狭幅カード劣化）、Frontmatter の枠付き表示、幅に合わせたプリラップを行い、`prewrapped = true` のときは Paragraph で二重折り返ししません。幅リサイズは `PreviewService` でデバウンス統合し、スクロール比率を保持して再描画します。Rendered 表示では `]` / `[` の見出しジャンプと `o` の Outline モーダル（`InputLayer::MarkdownOutline`）を使えます。外部 `[[previewers]]` が一致する場合は外部プレビューアを優先し、失敗・拒否時は組み込み Markdown へフォールバックします。
 - **ランタイムデータ**: キャッシュと認証状態を分離し、XDG ディレクトリ配下へ保存します（後述）。
@@ -126,7 +129,7 @@ tmado.toml.sample    全設定のコメント付きサンプル
 
 | データ | パス | 扱い |
 |---|---|---|
-| ハッシュキャッシュ DB | `$XDG_CACHE_HOME/tmado/cache.db`（未設定時 `~/.cache/tmado/cache.db`） | disposable。削除可 |
+| ハッシュキャッシュ DB | `$XDG_CACHE_HOME/tmado/cache.db`（未設定時 `~/.cache/tmado/cache.db`） | disposable。schema v2（hash_algorithm 付き）。削除可 |
 | OneDrive トークン | `$XDG_STATE_HOME/tmado/onedrive_token.json`（未設定時: macOS `~/Library/Application Support/tmado/onedrive_token.json`、その他 `~/.local/state/tmado/onedrive_token.json`） | 状態データ。Unix は `0600` |
 
 - 詳細は [`docs/cache-storage-design.md`](docs/cache-storage-design.md) を参照してください。
@@ -195,10 +198,11 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 - 作業単位（機能・設計・修正）ごとにブランチを分け、コミット履歴から変更内容を追えるようにする。
 - `main` / `master` へのマージはメンテナーが行う。作業ブランチから直接マージしない。
 - 仕様変更は設計ドキュメント、実装、テスト、設定サンプル、README/AGENTS を同じ変更単位で揃える。
+- リリース前に open な `workaround` Issue を確認し（`gh issue list --label workaround --state open`）、解除・再検討の条件に該当するものがないか確認する。
 - `v*` タグを push すると `.github/workflows/release.yml` が先に `cargo test --release --locked`（`CARGO_BUILD_JOBS=1`）を実行し、成功後に Linux amd64 / arm64 のリリースアーカイブと `SHA256SUMS` を生成して GitHub Release に添付します。同じタグでは build 成功後に `cargo publish --locked` で crates.io へも自動 publish します（リポジトリ secret `CARGO_REGISTRY_TOKEN` が必要、公開済みバージョンはスキップ）。タグ名 `vX.Y.Z` と `Cargo.toml` の version が一致している必要があります。
 - 既存機能・設定・Action の後方互換を維持する。互換性を壊す変更が必要な場合は、理由と移行方針をドキュメント化する。
 - `.github/workflows/` の Action はフル SHA に固定し、更新は Dependabot（`.github/dependabot.yml`）または月次統合 workflow で行う。Action を追加する場合はリポジトリ設定の allowed actions にも追加する。
-- `.github/workflows/monthly-dependencies.yml` は月次レビュー日に未マージの Dependabot minor/patch グループ PR と `dtolnay/rust-toolchain@stable` の SHA 更新を1つの PR にまとめる（手動実行は `workflow_dispatch`）。major 更新やその他の未グループ PR は自動統合せず、PR 本文または workflow summary に手動確認項目として残す。実行には Contents と Pull requests の write 権限を持つ fine-grained PAT を `MONTHLY_DEPS_TOKEN` secret に設定する必要がある。マージコンフリクトも自動解決しない。
+- `.github/workflows/monthly-dependencies.yml` は月次レビュー日に未マージの Dependabot minor/patch グループ PR と `dtolnay/rust-toolchain@stable` の SHA 更新を1つの PR にまとめる（手動実行は `workflow_dispatch`）。major 更新やその他の未グループ PR は自動統合せず、PR 本文または workflow summary に手動確認項目として残す。open な `workaround` Issue の一覧も PR 本文と workflow summary に出力する。実行には Contents と Pull requests の write 権限を持つ fine-grained PAT を `MONTHLY_DEPS_TOKEN` secret に設定する必要がある（`workaround` Issue の読み取りには GitHub Actions のトークンを使う）。マージコンフリクトも自動解決しない。
 - コミット前に `cargo test` と `cargo build` を実行し、可能なら `cargo build --release` も確認する。
 - ユーザー向けドキュメントと開発者向けドキュメントの責務を混在させない（ユーザー向けは `README.md`、開発者向けは本ファイルと `GEMINI.md`、設計詳細は `docs/`）。
 
@@ -228,6 +232,9 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 | [`docs/action-form-source-header-design.md`](docs/action-form-source-header-design.md) | ActionForm ソースヘッダ表示の将来設計（Backend Operation 限定） |
 | [`docs/action-placeholders-design.md`](docs/action-placeholders-design.md) | パス値・Action プレースホルダー（`source` / `destination` URI・path）の設計 |
 | [`docs/backend-transfer-design.md`](docs/backend-transfer-design.md) | ストレージバックエンド間転送、衝突解決、排他作成・上書き・中止時の制限 |
+| [`docs/duplicates-view-design.md`](docs/duplicates-view-design.md) | 重複排除ビューの Guide・マウス・共通パス表示・SmartMark の判定/スコープ/通知 |
+| [`docs/duplicates-extension-design.md`](docs/duplicates-extension-design.md) | 重複検出の結果モデル・フィルタ・並列ハッシュ・安全削除・UI 拡張・共通走査 |
+| [`docs/hidden-files-toggle-design.md`](docs/hidden-files-toggle-design.md) | Explorer の隠しファイル表示トグル（実行時状態、キャッシュ再構築、UI 表示） |
 | [`docs/shared-selection-preview-design.md`](docs/shared-selection-preview-design.md) | 衝突・重複画面の選択/プレビュー UI 共通化、手動プレビュー、クロスバックエンド重複の将来設計 |
 | [`docs/tabs-design.md`](docs/tabs-design.md) | 複数タブ、タブ間転送、`tab://` 仮想ストレージ参照の将来設計（v0.1.4 では無効） |
 
@@ -235,11 +242,11 @@ GUI や端末エミュレーターがない環境では、仮想ディスプレ�
 
 リリース前に確認・解消を検討している項目:
 
-- `delete_marked` / `mark_smart` はまだ UI 上で直接 await しており、`TaskKind::DeleteFiles` / `TaskKind::SmartMark` への統合が未完了（`docs/loading-indicators-design.md` §4）
 - Terminal/Edit 開始時のプレースホルダ、起動時 SSH 接続メッセージは未実装
 - v0.1.4 は単一ワークスペース固定で、タブ UI と `tab://` は無効（将来設計は `docs/tabs-design.md`）。URI（`ssh://` / `od://` / `rc://`）宛ての Copy/Move は共通コーディネーターを使用し、転送先は Local / SSH / rclone / OneDrive に対応。rclone は一時ファイル + `moveto` の best-effort で原子的 no-clobber 保証なし、OneDrive は upload session の `conflictBehavior=fail` / `If-Match` / `deferCommit` + 明示コミット / 中止時 `DELETE` を使うが、session 作成後の同時変更や最終応答喪失に対する完全な原子性は Graph が保証しない。URI 宛ての sudo は拒否し、Action の `overwrite` 設定は自動適用せず衝突画面で解決する。通常パス Action は従来のバックエンド操作と PTY sudo を維持し、SSH/SFTP v3 の上書きは親ディレクトリ置換を原子的に防げない
 - 設定画面の TUI 内 UI、OneDrive 認証の TUI 内導線は未実装（設定ファイル / CLI 認証のみ）
-- Windows は未対応。macOS と Android (Termux) は CI でビルド・テストを検証します
-- `ratatui-image` は Android で利用できない `rustix::shm` を 12.x が参照するため 11.1 系に固定しています
+- Windows は未対応。Linux は CI でテストとビルド、macOS は Intel runner でテストと Apple Silicon 向けクロスビルド、Android (Termux) は `aarch64-linux-android` のクロスビルドのみ検証します（#39, #40）
+- `ratatui-image` は Android で利用できない `rustix::shm` を 12.x が参照するため 11.1 系に固定しています（#41）
+- 一時的な回避策・プラットフォーム制約は GitHub Issue の `workaround` ラベルで管理します（`is:issue is:open label:workaround`）。コード・CI の該当箇所には `WORKAROUND(#NN)` コメントを置き、詳細は Issue を参照します
 - 旧 `metadata.db` / 旧トークン配置からの移行は提供しない（公開前方針）
 - 一部の設計ドキュメントに実装状況とズレた記述が残っている（リリース前に更新する）

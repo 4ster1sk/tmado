@@ -7,6 +7,7 @@
 # theme_color = "Yellow"
 # confirm_quit = true
 # reverse_scroll = false
+# Initial hidden-file visibility (toggle at runtime with '.'; not written back)
 # show_hidden = false
 # show_dotdot = true
 # show_current = true
@@ -135,6 +136,18 @@
 # shell_command = "$SHELL"
 # watch_mode = "off"                   # off | auto | inotify | python | poll
 # watch_interval_ms = 1000
+
+# --- Duplicates ---
+# [duplicates]
+# include_hidden = false
+# min_size = 1
+# max_size = 0
+# include_extensions = []
+# exclude_extensions = []
+# include_globs = []
+# exclude_globs = []
+# hash_concurrency = 2
+# verify_hash = true
 
 # --- Actions ---
 # Built-in actions (no configuration needed):

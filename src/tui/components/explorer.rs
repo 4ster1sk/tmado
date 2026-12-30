@@ -1,6 +1,6 @@
 use crate::tui::app::{App, Focus, InputMode, SortBy, SortDirection, ViewMode};
 use crate::tui::components::{Component, Message};
-use crate::tui::marquee::MarqueeConfig;
+use crate::tui::marquee::{render_scrolling_text, MarqueeConfig};
 use crate::tui::ui::truncate_end_width;
 use crate::tui::utils::format_size;
 use anyhow::Result;
@@ -164,28 +164,23 @@ impl Component for ExplorerComponent {
                     name_col_width,
                     viewport
                 );
-                app.explorer_marquee
-                    .sync(now, &marquee_config, key, name_width, viewport);
-                app.explorer_marquee.advance(now, &marquee_config);
                 if viewport == 0 {
                     truncate_end_width(
                         &format!("{}{}", row_data.prefix, row_data.name),
                         name_col_width,
                     )
-                } else if name_width <= viewport {
-                    format!("{}{}", row_data.prefix, row_data.name)
-                } else if marquee_config.enabled {
-                    format!(
-                        "{}{}",
-                        row_data.prefix,
-                        app.explorer_marquee.visible(&row_data.name)
-                    )
                 } else {
-                    format!(
-                        "{}{}",
-                        row_data.prefix,
-                        truncate_end_width(&row_data.name, viewport)
-                    )
+                    let name = render_scrolling_text(
+                        &mut app.explorer_marquee,
+                        now,
+                        &marquee_config,
+                        key,
+                        &row_data.name,
+                        name_width,
+                        viewport,
+                        truncate_end_width,
+                    );
+                    format!("{}{}", row_data.prefix, name)
                 }
             } else {
                 truncate_end_width(
@@ -200,15 +195,18 @@ impl Component for ExplorerComponent {
             ]));
         }
 
-        let title = if let Some(pending) = &app.pending_directory_load {
-            match pending.mode {
-                crate::tui::app::DirectoryLoadMode::Refresh => {
-                    " Files [Refreshing...] ".to_string()
-                }
-                crate::tui::app::DirectoryLoadMode::Navigate => " Files [Loading...] ".to_string(),
-            }
-        } else {
-            " Files ".to_string()
+        let pending_status =
+            app.pending_directory_load
+                .as_ref()
+                .map(|pending| match pending.mode {
+                    crate::tui::app::DirectoryLoadMode::Refresh => "Refreshing...",
+                    crate::tui::app::DirectoryLoadMode::Navigate => "Loading...",
+                });
+        let title = match (app.show_hidden, pending_status) {
+            (true, Some(status)) => format!(" Files [Hidden] [{}] ", status),
+            (true, None) => " Files [Hidden] ".to_string(),
+            (false, Some(status)) => format!(" Files [{}] ", status),
+            (false, None) => " Files ".to_string(),
         };
         let block = Block::default()
             .title(title)
@@ -327,6 +325,12 @@ impl Component for ExplorerComponent {
                     return Ok(Message::Consume);
                 }
 
+                KeyCode::Char('.') => {
+                    if let Err(e) = app.toggle_hidden_files().await {
+                        return Ok(Message::Error(e.to_string()));
+                    }
+                    return Ok(Message::Consume);
+                }
                 KeyCode::Char(' ') => {
                     app.toggle_mark();
                     let _ = app.update_preview().await;
