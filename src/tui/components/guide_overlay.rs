@@ -168,12 +168,12 @@ impl GuideOverlayComponent {
         };
         if app.is_image_preview_active() {
             return format!(
-                "\n [ Preview/Edit: Preview (Image) ]\n\n + / = / z / x / - : Zoom In / Out\n Arrow Keys        : Pan Image\n n / p             : Next / Prev Image in current list\n s                 : Toggle Slideshow\n m                 : Scale Mode\n b                 : Background\n i                 : File Info\n {}               : Refresh preview\n Tab / Esc         : {}\n h / ?             : Close this guide\n\n [ Mouse ]\n Wheel : Pan image\n Click : Focus Preview\n Double-click / e : Edit is disabled while viewing an image\n{}",
+                "\n [ Preview/Edit: Preview (Image) ]\n\n + / = / z / x / - : Zoom In / Out\n Arrow Keys        : Pan Image\n Shift+Up/Down     : Pan 10 Steps\n PageUp/PageDown   : Pan Page\n Space             : Pan Page Down\n n / p             : Next / Prev Image in current list\n s                 : Toggle Slideshow\n m                 : Scale Mode\n b                 : Background\n i                 : File Info\n {:<18}: Refresh preview\n Tab / Esc         : {}\n h / ?             : Close this guide\n\n [ Mouse ]\n Wheel : Pan image\n Click : Focus Preview\n Double-click / e : Edit is disabled while viewing an image\n{}",
                 refresh, back, ssh_note
             );
         }
         format!(
-            "\n [ Preview/Edit: Preview (Text/File) ]\n\n Arrow Keys   : Scroll Text\n e            : Edit File ('.' opens shell on Local/SSH)\n i            : File Info\n {}       : Refresh preview\n Tab / Esc    : {}\n h / ?        : Close this guide\n\n [ Mouse ]\n Wheel             : Scroll text\n Click             : Focus Preview\n Double-click/edit : Enter Edit mode (text preview only)\n{}",
+            "\n [ Preview/Edit: Preview (Text/File) ]\n\n Arrow Keys        : Scroll Text\n Shift+Up/Down     : Scroll 10 Lines\n PageUp/PageDown   : Scroll Page\n Space             : Scroll Page Down\n Home / End        : Top / Bottom\n e                 : Edit File ('.' opens shell on Local/SSH)\n v                 : Toggle Markdown Rendered / Raw\n ] / [             : Next / Previous Markdown Heading\n o                 : Markdown Outline (when Rendered)\n i                 : File Info\n {:<18}: Refresh preview\n Tab / Esc         : {}\n h / ?             : Close this guide\n\n [ Mouse ]\n Wheel             : Scroll text\n Click             : Focus Preview\n Double-click/edit : Enter Edit mode (text preview only)\n{}",
             refresh, back, ssh_note
         )
     }

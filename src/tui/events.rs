@@ -1,5 +1,6 @@
 use crate::core::{ssh::SshConnectionSpec, FileInfo, FileMetadata, StorageBackend};
 use crate::tui::app::DirectoryLoadMode;
+use crate::tui::markdown::MarkdownDocument;
 use crate::tui::path_input::PathSuggestion;
 use crate::tui::preview_service::{PreviewImage, PreviewRenderKey};
 use crossterm::event::Event;
@@ -55,6 +56,13 @@ pub enum BackendEvent {
         request_id: u64,
         path: PathBuf,
         lines: Vec<ratatui::text::Line<'static>>,
+    },
+    /// Rendered Markdown document generated in the text worker.
+    PreviewMarkdownRendered {
+        request_id: u64,
+        path: PathBuf,
+        width: u16,
+        document: MarkdownDocument,
     },
     /// Detailed metadata for the file-info popup.
     FileInfoLoaded {

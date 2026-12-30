@@ -277,6 +277,9 @@ Copy / Move / Rename / Mkdir / Delete は利用できます。バックエンド
 #### プレビュー画面
 
 - **矢印キー**: テキストスクロール / 画像パン
+- **Shift+Up / Shift+Down**: テキストを10行スクロール / 画像を10ステップパン
+- **PageUp / PageDown / Space**: テキストを1ページスクロール（画像は縦方向に大きくパン）
+- **Home / End**: テキストの先頭 / 末尾へ移動
 - **+ / = / z / x / -**: 画像のズームイン・ズームアウト
 - **m**: 画像スケールモード切替（FitAll / FitWidth / FitHeight / ActualSize）
 - **b**: 画像背景切替（Checkerboard / Gray / None）
@@ -284,6 +287,9 @@ Copy / Move / Rename / Mkdir / Delete は利用できます。バックエンド
 - **s**: スライドショー開始・停止
 - **a**: アクションメニュー表示（Explorer ビュー）
 - **e**: 編集 / ターミナルを開く（`.` は既定シェル。Local / SSH のみ）
+- **v**: 組み込み Markdown プレビューの Rendered / Raw 切替
+- **] / [**: Rendered Markdown の次の見出し / 前の見出しへジャンプ
+- **o**: Rendered Markdown の Outline（目次）モーダルを開く
 - **i**: ファイル情報を表示
 - **h / ?**: ガイド表示
 - **Tab / Esc**: エクスプローラーへ戻る
@@ -354,7 +360,7 @@ Copy / Move / Rename / Mkdir / Delete は利用できます。バックエンド
 
 - **左クリック**: ファイル選択、フォーカス切替、ダブルクリックでディレクトリを開く（Search Results / Tasks では開く / 位置へジャンプ、Duplicates Paths では位置へジャンプ）
 - **右クリック**: ファイル上でコンテキストメニュー（Open / Edit / Preview / Info / Mark / Refresh / Search / Duplicates / Go to Path / Task History / 設定 Action）。`.` では Edit が Shell として表示されます
-- **ポップアップ**: 外側クリックでは閉じません。Guide / FileInfo / InputBox / ActionMenu は右上の `[x]`、ActionForm は `[Cancel]`、QuitConfirm は `[No]` で閉じます（`Esc` も利用可能）
+- **ポップアップ**: 外側クリックでは閉じません。Guide / FileInfo / Markdown Outline / InputBox / ActionMenu は右上の `[x]`、ActionForm は `[Cancel]`、QuitConfirm は `[No]` で閉じます（`Esc` も利用可能）。Outline は行クリックで選択、ダブルクリックでその見出しへジャンプします
 - **ホイール**: 一覧は1ノッチ1行、Preview/Details はスクロール / パン。ホバー中のペインをスクロールし、フォーカスは奪いません
 - **ステータスバー**: `[h] Guide` / `[R/F5] Refresh` / `Dir: ...` / 競合表示のクリックで各画面を開きます
 - 画像プレビュー中はポップアップ表示中の画像を隠し、閉じると画像と画面を再描画します
@@ -464,6 +470,7 @@ cache_bytes = 67108864
 encode_cache_entries = 4
 encode_delay_ms = 20
 double_click_to_edit = true
+markdown = "rendered"
 
 [preview.remote]
 delay_ms = 350
@@ -488,12 +495,20 @@ timeout_ms = 5000
 # supports [[previewers]] when allow_project_previewers = true above).
 [[previewers]]
 name = "bat"
-match = ["*.rs", "*.md"]
+match = ["*.rs"]
 backends = ["local"]
 output = "text"
 text_format = "ansi"
 auto_load = "inherit"
 command = "bat --style=plain --color=always {input}"
+
+# Markdown preview with glow (ANSI text sized to the preview pane)
+[[previewers]]
+name = "markdown"
+match = ["*.md", "*.markdown"]
+output = "text"
+text_format = "ansi"
+command = "glow -s dark -w {cols} {input}"
 
 [[previewers]]
 name = "pdf"
@@ -604,6 +619,7 @@ marquee_max_cycles = 2
 | `preview.encode_cache_entries` | Local `4` / Remote `2` | エンコード結果キャッシュの件数 |
 | `preview.encode_delay_ms` | `20` | ズーム/パン/リサイズ連続操作をまとめてからエンコードを開始する遅延（ミリ秒、`0` で無効） |
 | `preview.double_click_to_edit` | `true` | Preview ペインのダブルクリックで Edit へ入るか（画像表示時は常に無効） |
+| `preview.markdown` | `"rendered"` | 組み込み Markdown プレビューの表示モード。`"rendered"`（整形表示）または `"raw"`（ソース表示）。Preview で `v` を押すと一時的に切り替え可能 |
 | `preview.remote.*` | 上記 Remote 値 | リモートバックエンド（OneDrive / rclone / SSH）用の上書き |
 | `preview.external.allow_project_previewers` | `false` | カレントの `tmado.toml` の `[[previewers]]` を有効化（信頼済みユーザー設定のみ有効） |
 | `preview.external.auto_load` | `"none"` | 外部プレビューアの自動実行。`"none"` / `"local"`（Local のみ） / `"all"` |
@@ -617,9 +633,23 @@ marquee_max_cycles = 2
 
 画像読み込み中はパスとスピナーを表示し、デコード・エンコード・構文ハイライトはバックグラウンドで実行します。画像は `max_pixels` で上限を守り `max_dimension` へ縮小してキャッシュします。8MiB を超える画像は自動先読みしません。
 
+#### 組み込み Markdown プレビュー
+
+`.md` / `.markdown` / `.mdown` / `.mkd`（大文字小文字を区別しない）は、組み込みレンダラーで見出し・段落・強調・インラインコード・コードブロック（構文ハイライト付き）・リスト・タスクリスト・引用・水平線・リンク・画像プレースホルダー・GFM 表・YAML フロントマターを整形表示します。既定は `[preview] markdown = "rendered"` です。
+
+- 表示幅に合わせて段落・見出し・引用・リスト・コードブロックを事前折り返しします。CJK 幅や結合文字・絵文字を考慮し、引用の `│ ` やリストのハンギングインデントを継続行にも維持します
+- GFM 表は `┌─┬─┐` / `├─┼─┤` / `└─┴─┘` / `│` の箱罫線で、Left / Center / Right 揃えとセル内スタイルを保持して描画します。幅が足りない場合は列を比例縮小してセルを複数行に折り返し、狭い画面（24 列未満など）では行ごとのカード表示へ劣化します
+- YAML フロントマターは `Frontmatter` 見出し付きの Dim なメタデータブロックとして表示します
+- リサイズ時は幅の再描画をデバウンスしてまとめ、現在の表示を保ったまま再描画します。スクロールバー幅は固定でちらつきません
+- Preview で `v` を押すと `Rendered` と `Raw`（ソース表示）を切り替えられます。整形表示中は `[MD]`、ソース表示中は `[Raw]` バッジが表示されます
+- Rendered Markdown の通常 Preview 表示中のみ、`]` / `[` で次 / 前の見出しへジャンプでき、`o` で見出しの Outline モーダルを開けます（Up / Down / PageUp / PageDown / Home / End で選択、Enter またはダブルクリックでジャンプ、Esc / `o` / `q` / `[x]` で閉じる。Up / Down / PageUp / PageDown とホイールは `reverse_scroll` に従う）
+- 256KiB を超える Markdown は整形せずソース表示へフォールバックし、タイトルは `[Raw]` になります（この状態では `v` による再整形は行いません）
+- `[[previewers]]` が `*.md` に一致する場合は外部プレビューアが優先されます。失敗・タイムアウト・拒否時は組み込み Markdown プレビューへフォールバックします
+- 編集（`e` / ダブルクリック）は Rendered / Raw のどちらでも通常のテキストファイルとして動作します
+
 #### 外部プレビュー（`[[previewers]]`）
 
-拡張子などに一致するファイルを任意のローカルコマンドでプレビューできます。出力はプレーンテキスト（既存のシンタックスハイライト）、ANSI SGR テキスト、または画像ファイル（`{out}`）に限定されます。コマンドには `{input}` / `{out}` / `{width_px}` / `{height_px}` / `{name}` / `{ext}` / `{backend}` を自動シェルクォート付きで渡せます。
+拡張子などに一致するファイルを任意のローカルコマンドでプレビューできます。出力はプレーンテキスト（既存のシンタックスハイライト）、ANSI SGR テキスト、または画像ファイル（`{out}`）に限定されます。コマンドには `{input}` / `{out}` / `{width_px}` / `{height_px}` / `{cols}` / `{rows}` / `{name}` / `{ext}` / `{backend}` を自動シェルクォート付きで渡せます（`{cols}` / `{rows}` は Preview 領域のセル数）。Markdown は組み込みプレビューがありますが、`[[previewers]]` で `*.md` を指定すれば例えば `glow -s dark -w {cols} {input}` のような外部プレビューアを優先させることもできます。
 
 - 既定では Preview を `Tab` またはクリックで選択したときのみ実行します。`preview.external.auto_load` と各ルールの `auto_load`（`inherit` / `none` / `local` / `all`）で自動実行を制御できます
 - リモート（SSH / OneDrive / rclone）は上限付きで一時ファイルへストリームし、失敗・タイムアウト・上限超過時は組み込みプレビューへフォールバックします

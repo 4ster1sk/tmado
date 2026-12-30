@@ -29,6 +29,7 @@ pub mod file_info;
 pub mod guide_overlay;
 pub mod input_box;
 pub mod loading_popup;
+pub mod markdown_outline;
 pub mod preview;
 pub mod quit_confirm;
 pub mod search;

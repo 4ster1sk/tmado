@@ -34,6 +34,7 @@ oauth2 = "5.0"
 
 # Previews & Utils
 syntect = { version = "5.2", default-features = false, features = ["parsing", "plist-load", "regex-onig", "default-syntaxes", "default-themes"] }
+pulldown-cmark = { version = "0.13", default-features = false }
 image = { version = "0.25", default-features = false, features = [
     "rayon", "bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm",
     "qoi", "tga", "tiff", "webp",

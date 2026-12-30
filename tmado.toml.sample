@@ -82,6 +82,8 @@ encode_cache_entries = 4
 encode_delay_ms = 20
 # Double-click Preview pane to enter Edit mode (images are always excluded)
 double_click_to_edit = true
+# Built-in Markdown preview mode: "rendered" or "raw" (toggle with v in Preview)
+markdown = "rendered"
 
 # Remote backend defaults (OneDrive / rclone). Uncomment to override.
 [preview.remote]
@@ -104,16 +106,26 @@ max_text_lines = 2000
 max_image_bytes = 16777216
 timeout_ms = 5000
 
+# Placeholders (shell-quoted automatically): {input} {out} {width_px}
+# {height_px} {cols} {rows} {name} {ext} {backend}
 # Example external previewers (uncomment to enable):
 # [[previewers]]
 # name = "bat"
-# match = ["*.rs", "*.md"]
+# match = ["*.rs"]
 # backends = ["local"]     # omit for all backends
 # output = "text"          # text | image
 # text_format = "ansi"     # plain | ansi
 # syntax = "auto"          # plain: auto | none | syntect syntax name
 # auto_load = "inherit"    # inherit | none | local | all
 # command = "bat --style=plain --color=always {input}"
+#
+# Markdown preview with glow (ANSI text sized to the preview pane):
+# [[previewers]]
+# name = "markdown"
+# match = ["*.md", "*.markdown"]
+# output = "text"
+# text_format = "ansi"
+# command = "glow -s dark -w {cols} {input}"
 #
 # [[previewers]]
 # name = "pdf"

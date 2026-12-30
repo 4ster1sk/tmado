@@ -1,8 +1,11 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::buffer::CellWidth;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, StyledGrapheme};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -48,6 +51,7 @@ pub enum InputLayer {
     QuitConfirm,
     Guide,
     FileInfo,
+    MarkdownOutline,
     ActionMenu,
     ActionForm,
     InputBox,
@@ -392,19 +396,154 @@ fn conflicts_with_fixed_shortcut(spec: &KeySpec) -> bool {
     )
 }
 
-pub fn wrapped_line_count(text: &str, width: u16) -> usize {
-    let width = width.max(1) as usize;
-    text.lines()
-        .map(|line| {
-            let w = line.width();
-            if w == 0 {
-                1
-            } else {
-                (w + width - 1) / width
+struct WrappedLineCounter {
+    max_width: usize,
+    lines: usize,
+    line_width: usize,
+    line_nonempty: bool,
+    word: Vec<usize>,
+    word_width: usize,
+    whitespace: VecDeque<usize>,
+    whitespace_width: usize,
+}
+
+impl WrappedLineCounter {
+    fn new(width: u16) -> Self {
+        Self {
+            max_width: width.max(1) as usize,
+            lines: 0,
+            line_width: 0,
+            line_nonempty: false,
+            word: Vec::new(),
+            word_width: 0,
+            whitespace: VecDeque::new(),
+            whitespace_width: 0,
+        }
+    }
+
+    fn emit_line(&mut self) {
+        self.lines += 1;
+        self.line_width = 0;
+        self.line_nonempty = false;
+    }
+
+    fn append_word(&mut self) {
+        let mut index = 0;
+        while index < self.word.len() {
+            let width = self.word[index];
+            if self.line_nonempty && self.line_width + width > self.max_width {
+                self.emit_line();
             }
-        })
-        .sum::<usize>()
-        .max(1)
+            self.line_width += width;
+            self.line_nonempty = true;
+            index += 1;
+        }
+        self.word.clear();
+        self.word_width = 0;
+    }
+
+    fn extend_whitespace_into_line(&mut self) {
+        if !self.whitespace.is_empty() {
+            self.line_nonempty = true;
+            self.line_width += self.whitespace_width;
+            self.whitespace.clear();
+        }
+        self.whitespace_width = 0;
+    }
+
+    /// Mirrors ratatui's `WordWrapper` (`Wrap { trim: false }`), while ensuring
+    /// wide graphemes at wrap boundaries never produce an over-wide line.
+    fn process_line<'a>(&mut self, graphemes: impl IntoIterator<Item = StyledGrapheme<'a>>) {
+        let before = self.lines;
+        self.line_width = 0;
+        self.line_nonempty = false;
+        self.word.clear();
+        self.word_width = 0;
+        self.whitespace.clear();
+        self.whitespace_width = 0;
+        let mut non_whitespace_previous = false;
+
+        for grapheme in graphemes {
+            let is_whitespace = grapheme.is_whitespace();
+            let symbol_width = grapheme.symbol.cell_width() as usize;
+            if symbol_width > self.max_width {
+                continue;
+            }
+
+            let word_found = non_whitespace_previous && is_whitespace;
+            let untrimmed_overflow = !self.line_nonempty
+                && self.word_width + self.whitespace_width + symbol_width > self.max_width;
+
+            if word_found || untrimmed_overflow {
+                self.extend_whitespace_into_line();
+                self.append_word();
+            }
+
+            let line_full = self.line_width >= self.max_width;
+            let pending_word_overflow = symbol_width > 0
+                && self.line_width + self.whitespace_width + self.word_width >= self.max_width;
+
+            if line_full || pending_word_overflow {
+                let mut remaining_width = self.max_width.saturating_sub(self.line_width);
+                self.emit_line();
+                while let Some(&width) = self.whitespace.front() {
+                    if width > remaining_width {
+                        break;
+                    }
+                    self.whitespace_width -= width;
+                    remaining_width -= width;
+                    self.whitespace.pop_front();
+                }
+                if is_whitespace && self.whitespace.is_empty() {
+                    continue;
+                }
+            }
+
+            if is_whitespace {
+                self.whitespace_width += symbol_width;
+                self.whitespace.push_back(symbol_width);
+            } else {
+                self.word_width += symbol_width;
+                self.word.push(symbol_width);
+            }
+            non_whitespace_previous = !is_whitespace;
+        }
+
+        self.extend_whitespace_into_line();
+        self.append_word();
+        if self.line_nonempty {
+            self.emit_line();
+        }
+        if self.lines == before {
+            self.lines += 1;
+        }
+    }
+}
+
+pub fn wrapped_line_count(text: &str, width: u16) -> usize {
+    let mut counter = WrappedLineCounter::new(width);
+    let mut had_line = false;
+    for line in text.lines() {
+        had_line = true;
+        let line = Line::from(line);
+        counter.process_line(line.styled_graphemes(Style::default()));
+    }
+    if had_line {
+        counter.lines.max(1)
+    } else {
+        1
+    }
+}
+
+pub fn wrapped_line_count_for_lines(lines: &[Line<'_>], width: u16) -> usize {
+    if lines.is_empty() {
+        return 1;
+    }
+    let mut counter = WrappedLineCounter::new(width);
+    for line in lines {
+        counter.process_line(line.styled_graphemes(Style::default()));
+    }
+    counter.lines.max(1)
 }
 pub const POPUP_MARGIN_X: u16 = 1;
 pub const POPUP_MARGIN_Y: u16 = 1;
@@ -543,4 +682,38 @@ pub fn tail_for_width(text: &str, max_width: usize) -> String {
     }
     chars.reverse();
     chars.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::text::Span;
+
+    #[test]
+    fn wrapped_line_count_matches_word_wrap_and_wide_chars() {
+        assert_eq!(wrapped_line_count("a你b", 2), 3);
+        assert_eq!(wrapped_line_count("a bbbbbb", 5), 3);
+        assert_eq!(wrapped_line_count("hello world", 5), 2);
+        assert_eq!(wrapped_line_count("你好世界", 4), 2);
+        assert_eq!(wrapped_line_count("你好世界", 3), 4);
+        assert_eq!(wrapped_line_count("a\n\nb", 5), 3);
+        assert_eq!(wrapped_line_count("", 5), 1);
+        assert_eq!(wrapped_line_count("a", 0), 1);
+        assert_eq!(wrapped_line_count("你", 1), 1);
+        assert_eq!(wrapped_line_count("AAAAAAAAAAAAAAAAAAAA    AAA", 20), 2);
+    }
+
+    #[test]
+    fn wrapped_line_count_handles_multi_span_and_empty_lines() {
+        let lines = vec![
+            Line::from(""),
+            Line::from(vec![Span::raw("a你"), Span::raw("b")]),
+        ];
+        assert_eq!(wrapped_line_count_for_lines(&lines, 2), 4);
+        assert_eq!(wrapped_line_count_for_lines(&lines, 5), 2);
+        let multi_span = vec![Line::from(vec![Span::raw("hello "), Span::raw("world")])];
+        assert_eq!(wrapped_line_count_for_lines(&multi_span, 5), 2);
+        assert_eq!(wrapped_line_count_for_lines(&multi_span, 11), 1);
+        assert_eq!(wrapped_line_count_for_lines(&[], 5), 1);
+    }
 }

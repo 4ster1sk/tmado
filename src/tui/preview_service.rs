@@ -210,11 +210,17 @@ pub struct EncodeRequest {
     pub pan: (i32, i32),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextPreviewMode {
+    Syntax { syntax: Option<String> },
+    Markdown { width: u16, theme_color: Color },
+}
+
 pub struct HighlightRequest {
     pub request_id: u64,
     pub path: PathBuf,
     pub content: String,
-    pub syntax: Option<String>,
+    pub mode: TextPreviewMode,
 }
 
 struct CacheEntry {
@@ -296,8 +302,13 @@ struct EncodeState {
     pending: Option<EncodeRequest>,
 }
 
+struct PendingHighlight {
+    request: HighlightRequest,
+    delay_ms: u64,
+}
+
 struct HighlightState {
-    pending: Option<HighlightRequest>,
+    pending: Option<PendingHighlight>,
 }
 
 struct Inner {
@@ -311,6 +322,8 @@ struct Inner {
     cache: Mutex<ImageCache>,
     picker: RwLock<Arc<Picker>>,
     encode_delay_ms: AtomicU64,
+    markdown_delay_ms: AtomicU64,
+    last_markdown_request: Mutex<Option<(u64, PathBuf, blake3::Hash)>>,
     latest_active_id: AtomicU64,
     stats: PreviewStats,
 }
@@ -336,6 +349,8 @@ impl PreviewService {
             cache: Mutex::new(ImageCache::new()),
             picker: RwLock::new(Arc::new(Picker::halfblocks())),
             encode_delay_ms: AtomicU64::new(20),
+            markdown_delay_ms: AtomicU64::new(20),
+            last_markdown_request: Mutex::new(None),
             latest_active_id: AtomicU64::new(0),
             stats: PreviewStats::default(),
         });
@@ -355,6 +370,13 @@ impl PreviewService {
     pub fn set_encode_delay_ms(&self, delay_ms: u64) {
         self.inner
             .encode_delay_ms
+            .store(delay_ms, Ordering::Relaxed);
+    }
+
+    #[allow(dead_code)]
+    pub fn set_markdown_delay_ms(&self, delay_ms: u64) {
+        self.inner
+            .markdown_delay_ms
             .store(delay_ms, Ordering::Relaxed);
     }
 
@@ -474,16 +496,43 @@ impl PreviewService {
         if req.content.len() > MAX_SYNTAX_HIGHLIGHT_BYTES {
             return;
         }
+        let is_markdown = matches!(req.mode, TextPreviewMode::Markdown { .. });
+        let delay_ms = if is_markdown {
+            let key = (
+                req.request_id,
+                req.path.clone(),
+                blake3::hash(req.content.as_bytes()),
+            );
+            let mut last = self.inner.last_markdown_request.lock().unwrap();
+            let is_resize = last
+                .as_ref()
+                .map(|(request_id, path, hash)| {
+                    *request_id == key.0 && *path == key.1 && *hash == key.2
+                })
+                .unwrap_or(false);
+            *last = Some(key);
+            if is_resize {
+                self.inner.markdown_delay_ms.load(Ordering::Relaxed)
+            } else {
+                0
+            }
+        } else {
+            *self.inner.last_markdown_request.lock().unwrap() = None;
+            0
+        };
         let mut state = self.inner.highlight_state.lock().unwrap();
-        if state
-            .pending
-            .as_ref()
-            .map(|p| p.request_id == req.request_id && p.path == req.path)
-            == Some(true)
+        if state.pending.as_ref().map(|pending| {
+            pending.request.request_id == req.request_id
+                && pending.request.path == req.path
+                && pending.request.mode == req.mode
+        }) == Some(true)
         {
             return;
         }
-        state.pending = Some(req);
+        state.pending = Some(PendingHighlight {
+            request: req,
+            delay_ms,
+        });
         drop(state);
         self.inner.highlight_notify.notify_one();
     }
@@ -628,52 +677,117 @@ async fn run_encode_worker(inner: Arc<Inner>) {
     }
 }
 
+enum WorkerHighlightResult {
+    Highlighted(Vec<ratatui::text::Line<'static>>),
+    Markdown {
+        width: u16,
+        document: crate::tui::markdown::MarkdownDocument,
+    },
+}
+
+fn plain_preview_lines(content: &str) -> Vec<ratatui::text::Line<'static>> {
+    content
+        .split('\n')
+        .map(|line| ratatui::text::Line::from(line.trim_end_matches('\r').to_string()))
+        .collect()
+}
+
 async fn run_highlight_worker(inner: Arc<Inner>) {
     loop {
         let req = loop {
             let notified = inner.highlight_notify.notified();
-            let next = inner.highlight_state.lock().unwrap().pending.take();
-            if let Some(req) = next {
-                break req;
+            let pending_delay = inner
+                .highlight_state
+                .lock()
+                .unwrap()
+                .pending
+                .as_ref()
+                .map(|pending| pending.delay_ms);
+            let Some(delay_ms) = pending_delay else {
+                notified.await;
+                continue;
+            };
+            if delay_ms == 0 {
+                if let Some(pending) = inner.highlight_state.lock().unwrap().pending.take() {
+                    break pending.request;
+                }
+                continue;
             }
-            notified.await;
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(delay_ms);
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {
+                    if let Some(pending) = inner.highlight_state.lock().unwrap().pending.take() {
+                        break pending.request;
+                    }
+                }
+                _ = notified => {
+                    // A newer request arrived: restart the coalescing window.
+                }
+            }
         };
         let request_id = req.request_id;
         let path = req.path;
         let content = req.content;
-        let syntax = req.syntax;
+        let mode = req.mode;
+        let too_large = content.len() > MAX_SYNTAX_HIGHLIGHT_BYTES;
         let path_for_worker = path.clone();
-        let lines = match tokio::task::spawn_blocking(move || {
-            highlight_with_default_sets_syntax(&path_for_worker, &content, syntax.as_deref())
-        })
-        .await
-        {
-            Ok(lines) => lines,
-            Err(error) => {
-                log::debug!("Syntax highlight worker failed: {}", error);
-                Vec::new()
+        let worker_result = match mode.clone() {
+            TextPreviewMode::Markdown { width, theme_color } if !too_large => {
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::tui::markdown::render_markdown(
+                        &content,
+                        crate::tui::markdown::MarkdownRenderOptions { width, theme_color },
+                    )
+                })
+                .await;
+                match result {
+                    Ok(document) => WorkerHighlightResult::Markdown { width, document },
+                    Err(error) => {
+                        log::debug!("Markdown worker failed: {}", error);
+                        WorkerHighlightResult::Highlighted(Vec::new())
+                    }
+                }
             }
+            TextPreviewMode::Syntax { syntax } if !too_large => {
+                let result = tokio::task::spawn_blocking(move || {
+                    highlight_with_default_sets_syntax(
+                        &path_for_worker,
+                        &content,
+                        syntax.as_deref(),
+                    )
+                })
+                .await;
+                match result {
+                    Ok(lines) => WorkerHighlightResult::Highlighted(lines),
+                    Err(error) => {
+                        log::debug!("Syntax highlight worker failed: {}", error);
+                        WorkerHighlightResult::Highlighted(Vec::new())
+                    }
+                }
+            }
+            _ => WorkerHighlightResult::Highlighted(plain_preview_lines(&content)),
         };
-        let superseded = inner
-            .highlight_state
-            .lock()
-            .unwrap()
-            .pending
-            .as_ref()
-            .map(|p| p.request_id != request_id)
-            .unwrap_or(false);
+        let superseded = inner.highlight_state.lock().unwrap().pending.is_some();
         if superseded {
             continue;
         }
         inner.stats.highlighted.fetch_add(1, Ordering::Relaxed);
-        let _ = inner
-            .tx
-            .send(TuiEvent::Backend(BackendEvent::PreviewHighlighted {
+        let event = match worker_result {
+            WorkerHighlightResult::Highlighted(lines) => BackendEvent::PreviewHighlighted {
                 request_id,
                 path,
                 lines,
-            }))
-            .await;
+            },
+            WorkerHighlightResult::Markdown { width, document } => {
+                BackendEvent::PreviewMarkdownRendered {
+                    request_id,
+                    path,
+                    width,
+                    document,
+                }
+            }
+        };
+        let _ = inner.tx.send(TuiEvent::Backend(event)).await;
     }
 }
 
@@ -1236,6 +1350,137 @@ mod tests {
         assert_eq!(stats.encode_superseded, 0);
     }
 
+    fn markdown_mode(width: u16) -> TextPreviewMode {
+        TextPreviewMode::Markdown {
+            width,
+            theme_color: Color::Yellow,
+        }
+    }
+
+    fn highlight_request(
+        request_id: u64,
+        path: &Path,
+        content: &str,
+        mode: TextPreviewMode,
+    ) -> HighlightRequest {
+        HighlightRequest {
+            request_id,
+            path: path.to_path_buf(),
+            content: content.to_string(),
+            mode,
+        }
+    }
+
+    async fn recv_backend_event(
+        rx: &mut mpsc::Receiver<TuiEvent>,
+        timeout: Duration,
+        context: &str,
+    ) -> BackendEvent {
+        match tokio::time::timeout(timeout, rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{context} timed out"))
+            .unwrap_or_else(|| panic!("{context}: channel closed"))
+        {
+            TuiEvent::Backend(event) => event,
+            _ => panic!("{context}: expected backend event"),
+        }
+    }
+
+    async fn assert_no_backend_event(
+        rx: &mut mpsc::Receiver<TuiEvent>,
+        timeout: Duration,
+        context: &str,
+    ) {
+        assert!(
+            tokio::time::timeout(timeout, rx.recv()).await.is_err(),
+            "{context}: unexpected extra event"
+        );
+    }
+
+    async fn wait_until_highlight_taken(service: &PreviewService, context: &str) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if service
+                .inner
+                .highlight_state
+                .lock()
+                .unwrap()
+                .pending
+                .is_none()
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{context}: worker did not take request"
+            );
+            tokio::task::yield_now().await;
+        }
+    }
+
+    fn assert_markdown_rendered(
+        event: BackendEvent,
+        expected_width: u16,
+    ) -> crate::tui::markdown::MarkdownDocument {
+        match event {
+            BackendEvent::PreviewMarkdownRendered {
+                width, document, ..
+            } => {
+                assert_eq!(width, expected_width);
+                document
+            }
+            _ => panic!("expected markdown rendered event"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_markdown_highlight_initial_and_mode_switch_not_delayed() {
+        let _ = highlight_with_default_sets(Path::new("warm.txt"), "warm\n");
+        let (tx, mut rx) = mpsc::channel(100);
+        let service = PreviewService::new(tx);
+        service.set_markdown_delay_ms(250);
+        let path_a = PathBuf::from("a.md");
+        let path_b = PathBuf::from("b.md");
+        let content_a = "# A\n\nBody\n";
+        let content_b = "# B\n\nChanged body\n";
+
+        service.request_highlight(highlight_request(1, &path_a, content_a, markdown_mode(20)));
+        let first = recv_backend_event(&mut rx, Duration::from_millis(100), "initial render").await;
+        assert_markdown_rendered(first, 20);
+
+        service.request_highlight(highlight_request(1, &path_b, content_a, markdown_mode(20)));
+        match recv_backend_event(&mut rx, Duration::from_millis(100), "new file render").await {
+            BackendEvent::PreviewMarkdownRendered { path, width, .. } => {
+                assert_eq!(path, path_b);
+                assert_eq!(width, 20);
+            }
+            _ => panic!("expected new-file markdown render"),
+        }
+
+        service.request_highlight(highlight_request(1, &path_b, content_b, markdown_mode(20)));
+        let changed = recv_backend_event(
+            &mut rx,
+            Duration::from_millis(100),
+            "changed content render",
+        )
+        .await;
+        assert_markdown_rendered(changed, 20);
+
+        service.request_highlight(highlight_request(
+            1,
+            &path_b,
+            content_b,
+            TextPreviewMode::Syntax { syntax: None },
+        ));
+        let syntax = recv_backend_event(&mut rx, Duration::from_millis(100), "syntax render").await;
+        assert!(matches!(syntax, BackendEvent::PreviewHighlighted { .. }));
+
+        service.request_highlight(highlight_request(1, &path_b, content_b, markdown_mode(20)));
+        let mode_switch =
+            recv_backend_event(&mut rx, Duration::from_millis(100), "mode switch render").await;
+        assert_markdown_rendered(mode_switch, 20);
+    }
+
     #[test]
     fn test_highlight_worker_function_styles_rust() {
         let lines = highlight_with_default_sets(Path::new("main.rs"), "fn main() {}\n");
@@ -1244,5 +1489,169 @@ mod tests {
             .iter()
             .flat_map(|l| l.spans.iter())
             .any(|s| s.style.fg.is_some()));
+    }
+
+    #[tokio::test]
+    async fn test_markdown_highlight_coalesces_resizes_and_supersedes_inflight() {
+        let (tx, mut rx) = mpsc::channel(100);
+        let service = PreviewService::new(tx);
+        service.set_markdown_delay_ms(200);
+        let path = PathBuf::from("note.md");
+        let content = "# Title\n\nBody text for wrapping\n";
+
+        service.request_highlight(highlight_request(5, &path, content, markdown_mode(20)));
+        let first = recv_backend_event(
+            &mut rx,
+            Duration::from_millis(100),
+            "initial markdown render",
+        )
+        .await;
+        assert_markdown_rendered(first, 20);
+
+        service.request_highlight(highlight_request(5, &path, content, markdown_mode(30)));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        service.request_highlight(highlight_request(5, &path, content, markdown_mode(40)));
+        let event = recv_backend_event(&mut rx, Duration::from_secs(2), "coalesced resize").await;
+        let document = assert_markdown_rendered(event, 40);
+        assert!(document.prewrapped);
+        assert_no_backend_event(
+            &mut rx,
+            Duration::from_millis(80),
+            "coalesced intermediate resize",
+        )
+        .await;
+        assert_eq!(service.stats().highlighted, 2);
+
+        // A resize queued while an older resize is in flight is superseded by the newest.
+        let (tx, mut rx) = mpsc::channel(100);
+        let service = PreviewService::new(tx);
+        service.set_markdown_delay_ms(0);
+        let path = PathBuf::from("big.md");
+        let mut content = String::new();
+        for i in 0..400 {
+            content.push_str(&format!(
+                "Paragraph {i} {} with enough words to spend a little time rendering and wrapping.\n\n",
+                "word ".repeat(40)
+            ));
+        }
+        service.request_highlight(highlight_request(1, &path, &content, markdown_mode(20)));
+        let first = recv_backend_event(&mut rx, Duration::from_secs(3), "initial big render").await;
+        assert_markdown_rendered(first, 20);
+
+        service.request_highlight(highlight_request(1, &path, &content, markdown_mode(30)));
+        wait_until_highlight_taken(&service, "resize request").await;
+        service.request_highlight(highlight_request(1, &path, &content, markdown_mode(40)));
+        let mut emitted_widths = Vec::new();
+        loop {
+            let event = recv_backend_event(&mut rx, Duration::from_secs(3), "newest resize").await;
+            if let BackendEvent::PreviewMarkdownRendered { width, .. } = event {
+                emitted_widths.push(width);
+                if width == 40 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(emitted_widths, vec![40]);
+        assert_eq!(service.stats().highlighted, 2);
+        assert_no_backend_event(&mut rx, Duration::from_millis(80), "superseded resize").await;
+    }
+
+    #[tokio::test]
+    async fn test_highlight_supersedes_stale_mode_and_non_markdown_override() {
+        let (tx, mut rx) = mpsc::channel(100);
+        let service = PreviewService::new(tx);
+        let path = PathBuf::from("note.md");
+        let content = "# Title\n\nBody\n";
+        service.request_highlight(highlight_request(7, &path, content, markdown_mode(10)));
+        wait_until_highlight_taken(&service, "first highlight request").await;
+        let second_mode = TextPreviewMode::Syntax { syntax: None };
+        service.request_highlight(highlight_request(7, &path, content, second_mode.clone()));
+        {
+            let state = service.inner.highlight_state.lock().unwrap();
+            let pending = state.pending.as_ref().expect("second request queued");
+            assert_eq!(pending.request.mode, second_mode);
+        }
+        match recv_backend_event(&mut rx, Duration::from_secs(2), "stale markdown result").await {
+            BackendEvent::PreviewHighlighted {
+                request_id,
+                path: event_path,
+                lines,
+            } => {
+                assert_eq!(request_id, 7);
+                assert_eq!(event_path, path);
+                assert!(lines.iter().any(|line| {
+                    let text: String = line
+                        .spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect();
+                    text.contains("Title")
+                }));
+            }
+            _ => panic!("expected stale markdown result to be dropped"),
+        }
+        assert_eq!(service.stats().highlighted, 1);
+        assert_no_backend_event(&mut rx, Duration::from_millis(50), "stale mode result").await;
+
+        // A non-markdown request replaces a pending delayed markdown resize.
+        let _ = highlight_with_default_sets(Path::new("warm.txt"), "warm\n");
+        let (tx, mut rx) = mpsc::channel(100);
+        let service = PreviewService::new(tx);
+        service.set_markdown_delay_ms(200);
+        let path = PathBuf::from("note.md");
+        let content = "# Title\n\nBody\n";
+        service.request_highlight(highlight_request(7, &path, content, markdown_mode(20)));
+        let first = recv_backend_event(
+            &mut rx,
+            Duration::from_millis(100),
+            "initial markdown render",
+        )
+        .await;
+        assert_markdown_rendered(first, 20);
+
+        service.request_highlight(highlight_request(7, &path, content, markdown_mode(30)));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        service.request_highlight(highlight_request(
+            7,
+            &path,
+            content,
+            TextPreviewMode::Syntax { syntax: None },
+        ));
+        match recv_backend_event(&mut rx, Duration::from_millis(120), "non-markdown override").await
+        {
+            BackendEvent::PreviewHighlighted {
+                request_id,
+                path: event_path,
+                ..
+            } => {
+                assert_eq!(request_id, 7);
+                assert_eq!(event_path, path);
+            }
+            _ => panic!("unexpected event"),
+        }
+        assert_eq!(service.stats().highlighted, 2);
+        assert_no_backend_event(
+            &mut rx,
+            Duration::from_millis(250),
+            "delayed markdown resize after override",
+        )
+        .await;
+
+        // Oversized content is rejected before queuing.
+        let (tx, _rx) = mpsc::channel(10);
+        let service = PreviewService::new(tx);
+        service.request_highlight(highlight_request(
+            1,
+            Path::new("big.md"),
+            &"x".repeat(MAX_SYNTAX_HIGHLIGHT_BYTES + 1),
+            markdown_mode(40),
+        ));
+        assert!(service
+            .inner
+            .highlight_state
+            .lock()
+            .unwrap()
+            .pending
+            .is_none());
     }
 }

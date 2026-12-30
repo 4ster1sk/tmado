@@ -31,6 +31,7 @@
 # encode_cache_entries = 4
 # encode_delay_ms = 20
 # double_click_to_edit = true
+# markdown = "rendered"                # rendered | raw
 #
 # [preview.remote]                     # OneDrive / rclone / SSH defaults
 # delay_ms = 350
@@ -49,14 +50,24 @@
 # max_image_bytes = 16777216
 # timeout_ms = 5000
 #
+# Placeholders: {input} {out} {width_px} {height_px} {cols} {rows} {name} {ext} {backend}
+#
 # [[previewers]]
 # name = "bat"
-# match = ["*.rs", "*.md"]
+# match = ["*.rs"]
 # backends = ["local"]                 # omit for all backends
 # output = "text"                      # text | image
 # text_format = "ansi"                 # plain | ansi
 # auto_load = "inherit"                # inherit | none | local | all
 # command = "bat --style=plain --color=always {input}"
+#
+# Markdown preview with glow (ANSI text sized to the preview pane):
+# [[previewers]]
+# name = "markdown"
+# match = ["*.md", "*.markdown"]
+# output = "text"
+# text_format = "ansi"
+# command = "glow -s dark -w {cols} {input}"
 #
 # [[previewers]]
 # name = "pdf"
