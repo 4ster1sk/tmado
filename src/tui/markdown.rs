@@ -1624,22 +1624,52 @@ impl MarkdownRenderer {
 
     fn render_code_block(&mut self, code: CodeState) {
         let total_width = self.width.max(1) as usize;
+        let container_prefix = truncate_spans_to_width(
+            &self.container_prefix_spans(),
+            total_width.saturating_sub(1),
+        );
+        let container_width = spans_display_width(&container_prefix);
+        let available = total_width.saturating_sub(container_width);
+        let show_frame = available >= 4;
+        let border_style = Style::default().fg(Color::DarkGray);
+        let lang_style = Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD);
+
+        if show_frame {
+            let mut top_spans = container_prefix.clone();
+            if let Some(lang) = code.lang.as_deref().filter(|lang| !lang.is_empty()) {
+                let max_lang = available.saturating_sub(5);
+                if max_lang >= 1 {
+                    let label = truncate_end_width(&sanitize_text(lang), max_lang);
+                    let fill = available.saturating_sub(5 + label.width());
+                    top_spans.push(Span::styled("┌─ ", border_style));
+                    top_spans.push(Span::styled(label, lang_style));
+                    top_spans.push(Span::styled(
+                        format!(" {}┐", "─".repeat(fill)),
+                        border_style,
+                    ));
+                } else {
+                    top_spans.push(Span::styled(
+                        format!("┌{}┐", "─".repeat(available.saturating_sub(2))),
+                        border_style,
+                    ));
+                }
+            } else {
+                top_spans.push(Span::styled(
+                    format!("┌{}┐", "─".repeat(available.saturating_sub(2))),
+                    border_style,
+                ));
+            }
+            self.lines.push(Line::from(top_spans));
+        }
+
         let prefix = truncate_spans_to_width(
             &self.code_block_prefix_spans(),
             total_width.saturating_sub(1),
         );
         let prefix_width = spans_display_width(&prefix);
         let cont_limit = total_width.saturating_sub(prefix_width).max(1);
-        if let Some(lang) = code.lang.as_deref().filter(|lang| !lang.is_empty()) {
-            let style = Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::BOLD);
-            let mut spans = prefix.clone();
-            spans.push(Span::styled(sanitize_text(lang), style));
-            for line in wrap_code_spans(&spans, total_width, cont_limit, &prefix) {
-                self.lines.push(Line::from(line));
-            }
-        }
         let content = sanitize_code(&code.content);
         let highlighted = crate::tui::preview_service::highlight_with_default_sets_syntax(
             Path::new("snippet"),
@@ -1648,14 +1678,23 @@ impl MarkdownRenderer {
         );
         if highlighted.is_empty() {
             self.lines.push(Line::from(prefix));
-            return;
-        }
-        for line in highlighted {
-            let mut spans = prefix.clone();
-            spans.extend(line.spans);
-            for wrapped in wrap_code_spans(&spans, total_width, cont_limit, &prefix) {
-                self.lines.push(Line::from(wrapped));
+        } else {
+            for line in highlighted {
+                let mut spans = prefix.clone();
+                spans.extend(line.spans);
+                for wrapped in wrap_code_spans(&spans, total_width, cont_limit, &prefix) {
+                    self.lines.push(Line::from(wrapped));
+                }
             }
+        }
+
+        if show_frame {
+            let mut bottom_spans = container_prefix;
+            bottom_spans.push(Span::styled(
+                format!("└{}┘", "─".repeat(available.saturating_sub(2))),
+                border_style,
+            ));
+            self.lines.push(Line::from(bottom_spans));
         }
     }
 
@@ -2257,11 +2296,14 @@ mod tests {
             );
         }
         assert!(texts.iter().any(|text| text == "Para"));
-        assert!(texts.iter().any(|text| text == "│ rust"));
+        assert!(texts
+            .iter()
+            .any(|text| text.starts_with("┌─ rust ") && text.ends_with('┐')));
         assert!(texts.iter().any(|text| text == "│ fn x(){}"));
 
         let code_first = render("```\ncode\n```\n");
-        assert!(line_text(&code_first.lines[0]).starts_with("│ code"));
+        assert!(line_text(&code_first.lines[0]).starts_with('┌'));
+        assert_eq!(line_text(&code_first.lines[1]), "│ code");
         let table_first = render("| A | B |\n| --- | --- |\n| 1 | 2 |\n");
         assert!(all_text(&table_first).contains("A"));
         assert!(!line_text(&table_first.lines[0]).trim().is_empty());
@@ -2436,9 +2478,13 @@ mod tests {
     #[test]
     fn test_fenced_code_blocks_languages_containers_and_wrapping() {
         let doc = render("```rust\nfn main() { let x = 1; }\n```\n");
-        let text = all_text(&doc);
-        assert!(text.contains("rust"));
-        assert!(text.contains("fn main()"));
+        let texts = line_texts(&doc);
+        assert!(texts[0].starts_with("┌─ rust "));
+        assert!(texts[0].ends_with('┐'));
+        assert_eq!(texts[0].width(), 40);
+        assert!(texts.last().unwrap().starts_with('└'));
+        assert!(texts.last().unwrap().ends_with('┘'));
+        assert_eq!(texts.last().unwrap().width(), 40);
         let code_line = line_containing(&doc, "fn main()");
         assert!(code_line.spans[0].content.starts_with("│ "));
         assert!(code_line
@@ -2449,18 +2495,26 @@ mod tests {
 
         let doc = render("```notalang\nhello world\n```\n");
         let texts = line_texts(&doc);
-        assert_eq!(
-            texts,
-            vec!["│ notalang".to_string(), "│ hello world".to_string()]
-        );
+        assert_eq!(texts.len(), 3);
+        assert!(texts[0].starts_with("┌─ notalang "));
+        assert!(texts[0].ends_with('┐'));
+        assert_eq!(texts[1], "│ hello world");
+        assert!(texts[2].starts_with('└'));
+        assert!(texts[2].ends_with('┘'));
 
         let doc = render("```\nplain text\n```\n");
         let texts = line_texts(&doc);
-        assert_eq!(texts, vec!["│ plain text".to_string()]);
+        assert_eq!(texts.len(), 3);
+        assert_eq!(texts[0], format!("┌{}┐", "─".repeat(38)));
+        assert_eq!(texts[1], "│ plain text");
+        assert_eq!(texts[2], format!("└{}┘", "─".repeat(38)));
 
         let doc = render("    indented code\n");
         let texts = line_texts(&doc);
-        assert_eq!(texts, vec!["│ indented code".to_string()]);
+        assert_eq!(texts.len(), 3);
+        assert_eq!(texts[0], format!("┌{}┐", "─".repeat(38)));
+        assert_eq!(texts[1], "│ indented code");
+        assert_eq!(texts[2], format!("└{}┘", "─".repeat(38)));
 
         let quoted = render("> ```rust\n> fn q() {}\n> ```\n");
         let header = quoted
@@ -2468,10 +2522,10 @@ mod tests {
             .iter()
             .find(|line| line_text(line).contains("rust"))
             .expect("quoted header");
-        assert_eq!(line_text(header), "│ │ rust");
+        assert!(line_text(header).starts_with("│ ┌─ rust "));
+        assert!(line_text(header).ends_with('┐'));
         assert_eq!(header.spans[0].content.as_ref(), "│ ");
         assert_eq!(header.spans[0].style.fg, Some(Color::Yellow));
-        assert_eq!(header.spans[1].content.as_ref(), "│ ");
         let code_line = quoted
             .lines
             .iter()
@@ -2485,6 +2539,7 @@ mod tests {
             .iter()
             .skip(2)
             .any(|span| span.style.fg.is_some()));
+        assert!(line_text(quoted.lines.last().unwrap()).starts_with("│ └"));
 
         let listed = render("- item\n\n  ```rust\n  fn l() {}\n  ```\n");
         let list_header = listed
@@ -2492,7 +2547,8 @@ mod tests {
             .iter()
             .find(|line| line_text(line).contains("rust"))
             .expect("list header");
-        assert_eq!(line_text(list_header), "  │ rust");
+        assert!(line_text(list_header).starts_with("  ┌─ rust "));
+        assert!(line_text(list_header).ends_with('┐'));
         let list_code = listed
             .lines
             .iter()
@@ -2523,7 +2579,7 @@ mod tests {
             "unexpected lines: {:?}",
             first_texts
         );
-        assert_eq!(first_texts[header_idx], "  │ rust");
+        assert!(first_texts[header_idx].starts_with("  ┌─ rust "));
         assert!(first_texts.iter().any(|text| text == "  │ fn first() {}"));
 
         let content = concat!(
@@ -2534,7 +2590,19 @@ mod tests {
         for width in 1..=10u16 {
             let doc = render_width(content, width);
             assert_all_lines_fit(&doc, width);
-            if width >= 5 {
+            if width >= 6 {
+                assert!(line_text(&doc.lines[0]).starts_with("│ ┌"));
+                assert!(line_text(doc.lines.last().unwrap()).starts_with("│ └"));
+                for line in &doc.lines[1..doc.lines.len() - 1] {
+                    let text = line_text(line);
+                    assert!(
+                        text.starts_with("│ │ "),
+                        "missing blockquote code prefix at width {}: {:?}",
+                        width,
+                        text
+                    );
+                }
+            } else if width == 5 {
                 for line in &doc.lines {
                     let text = line_text(line);
                     assert!(
@@ -3398,7 +3466,14 @@ mod tests {
 
         let empty_lang = render("```\x1b\nplain\n```\n");
         let texts = line_texts(&empty_lang);
-        assert_eq!(texts, vec!["│ plain".to_string()]);
+        assert_eq!(
+            texts,
+            vec![
+                format!("┌{}┐", "─".repeat(38)),
+                "│ plain".to_string(),
+                format!("└{}┘", "─".repeat(38)),
+            ]
+        );
     }
 
     #[test]
